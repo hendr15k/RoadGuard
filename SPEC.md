@@ -11,7 +11,7 @@
 - **Target SDK**: 34 (Android 14)
 - **UI Framework**: Jetpack Compose with Material 3
 - **Camera**: CameraX
-- **ML/Detection**: ML Kit for lane detection and object detection (Firebase ML Kit)
+- **ML/Detection**: ML Kit for object detection, TensorFlow Lite UFLD for lane detection (bundled model, classic CV fallback)
 - **Architecture**: MVVM with Clean Architecture layers
 - **DI**: Hilt
 - **Async**: Kotlin Coroutines + Flow

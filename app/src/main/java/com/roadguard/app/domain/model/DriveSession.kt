@@ -22,7 +22,10 @@ data class DriveSessionStats(
 ) {
     val durationMs: Long get() = (nowMs - startedAtMs).coerceAtLeast(0L)
 
-    val totalIncidents: Int get() = laneDepartureCount + collisionCount
+    /** Lane + collision tallies, saturated so huge counts cannot overflow Int. */
+    val totalIncidents: Int
+        get() = (laneDepartureCount.toLong() + collisionCount.toLong())
+            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 
     /** Share of the drive spent under an active warning, 0f..1f. */
     val warningTimeFraction: Float
@@ -30,21 +33,23 @@ data class DriveSessionStats(
         else (warningTimeMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
 
     /**
-     * 100 for a clean drive, falling with the incident *rate* (not the raw
-     * count, so a long motorway stint is not punished for one slip) and with
-     * the severity of collisions.
-     *
-     * Formula: 100 − 8·(incidents per minute) − 10·collisions − 10·urgent.
-     * Clamped to 0..100.
+     * The scoring rule of [DriveRecord.safetyScoreOf], shared so the
+     * live HUD and the persisted history cannot drift apart. A
+     * zero-duration drive is NOT automatically perfect: incidents
+     * happened on it, so it is scored on severity alone — a clean
+     * zero-duration drive stays 100, one with incidents does not.
+     * Penalties accumulate in Long so huge counts cannot overflow
+     * Int before the 0..100 clamp; the rate penalty truncates as
+     * [DriveRecord.safetyScoreOf] always has.
      */
     val safetyScore: Int
-        get() {
-            if (durationMs <= 0L) return 100
-            val minutes = durationMs / 60_000f
-            val ratePenalty = ((totalIncidents / minutes) * 8f).toInt()
-            val severityPenalty = collisionCount * 10 + urgentCollisionCount * 10
-            return (100 - ratePenalty - severityPenalty).coerceIn(0, 100)
-        }
+        get() = DriveRecord.safetyScoreOf(
+            startedAtMs = startedAtMs,
+            endedAtMs = nowMs,
+            laneDepartureCount = laneDepartureCount,
+            collisionCount = collisionCount,
+            urgentCollisionCount = urgentCollisionCount
+        )
 }
 
 /**

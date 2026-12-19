@@ -2,6 +2,8 @@ package com.roadguard.app.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -14,6 +16,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import com.roadguard.app.domain.model.AlertPolicy
 import com.roadguard.app.domain.model.LaneCurve
 import com.roadguard.app.domain.model.LaneInfo
+import com.roadguard.app.domain.model.isFresh
+import kotlinx.coroutines.delay
 import com.roadguard.app.ui.theme.DangerRed
 import com.roadguard.app.ui.theme.SafeGreen
 import com.roadguard.app.ui.theme.WarningYellow
@@ -41,8 +45,18 @@ fun LaneOverlay(
     fillCenter: Boolean = true,
     hoodFraction: Float = 0f
 ) {
+    // Curves expire on their own clock so a stalled analysis pipeline cannot
+    // leave the last geometry painted over a moving preview forever.
+    val now by produceState(initialValue = System.currentTimeMillis(), laneInfo) {
+        if (laneInfo == null) return@produceState
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(250L)
+        }
+    }
+    val freshLane = laneInfo?.takeIf { it.isFresh(now) }
     Canvas(modifier = modifier) {
-        laneInfo?.let { drawLaneOverlay(it, fillCenter, hoodFraction) }
+        freshLane?.let { drawLaneOverlay(it, fillCenter, hoodFraction) }
     }
 }
 

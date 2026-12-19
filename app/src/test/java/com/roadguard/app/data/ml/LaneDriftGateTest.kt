@@ -72,6 +72,32 @@ class LaneDriftGateTest {
             "the mirror ceiling must be above zero, otherwise the cap is meaningless",
             mirroredConfidence > 0f
         )
+        // The production constant itself, fed through the gate at the maximum
+        // possible offset, must never warn. (The companion test in
+        // UfldLaneDetectorTest additionally pins the confidence evaluate()
+        // actually computes for a mirrored pair.)
+        assertFalse(
+            "a sample at the mirror cap never warns, however large the offset",
+            LaneDriftGate.isDriftingLeft(
+                centerOffset = -width.toFloat(),
+                frameWidth = width,
+                sensitivity = sensitivity,
+                confidence = mirroredConfidence,
+                leftCurveValid = true,
+                rightCurveValid = true
+            )
+        )
+        assertFalse(
+            "the mirror cap must not warn to the right either",
+            LaneDriftGate.isDriftingRight(
+                centerOffset = width.toFloat(),
+                frameWidth = width,
+                sensitivity = sensitivity,
+                confidence = mirroredConfidence,
+                leftCurveValid = true,
+                rightCurveValid = true
+            )
+        )
         assertFalse(
             "a sample below the floor never warns, however large the offset",
             LaneDriftGate.isDriftingLeft(
@@ -81,6 +107,35 @@ class LaneDriftGateTest {
                 confidence = LaneDriftGate.MIN_CONFIDENCE - 0.01f,
                 leftCurveValid = true,
                 rightCurveValid = true
+            )
+        )
+    }
+
+    @Test
+    fun anImplausibleStepBetweenSamplesVetoesTheWarning() {
+        // The gate-side half of the step veto: a jump of more than half an ego
+        // lane between the previous smoothed offset and the current one is
+        // implausible. Without post-reset history the gate may not warn.
+        val laneWidth = 800f
+        val limit = LaneDriftGate.MAX_STEP_FRACTION * laneWidth
+        assertFalse(
+            "a step exactly at the lane-width bound is still accepted",
+            LaneDriftGate.isImplausibleStep(0f, limit, laneWidth)
+        )
+        assertTrue(
+            LaneDriftGate.isImplausibleStep(0f, limit + 0.1f, laneWidth)
+        )
+        assertFalse(
+            "the UFLD veto resets history to empty; below MIN_HISTORY no warning",
+            LaneDriftGate.isDriftingRight(
+                centerOffset = limit + 100f,
+                frameWidth = width,
+                sensitivity = sensitivity,
+                confidence = 0.9f,
+                leftCurveValid = true,
+                rightCurveValid = true,
+                historySize = 0,
+                laneWidth = laneWidth
             )
         )
     }

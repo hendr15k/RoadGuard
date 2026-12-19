@@ -28,21 +28,23 @@ import com.roadguard.app.ui.theme.WarningYellow
 fun UpdateBanner(
     updateState: UpdateState,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetry: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
-    // Hoisted so the exit animation keeps rendering content: reading
-    // `updateState as? UpdateAvailable` inside AnimatedVisibility goes null
-    // on dismiss and an empty card animates out instead of the content.
+    // Keep the last update visible while the exit animation runs: re-deriving
+    // it from the current state made the card collapse empty on dismiss.
     val available = updateState as? UpdateState.UpdateAvailable
+    var lastAvailable by remember { mutableStateOf<UpdateState.UpdateAvailable?>(null) }
+    if (available != null) lastAvailable = available
     AnimatedVisibility(
         visible = available != null,
         enter = expandVertically(),
         exit = shrinkVertically(),
         modifier = modifier
     ) {
-        available?.let { state ->
+        lastAvailable?.let { state ->
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -140,6 +142,33 @@ fun UpdateBanner(
                 }
             }
         }
+    }
+
+    when (updateState) {
+        is UpdateState.Checking -> CheckingForUpdates(modifier = modifier)
+        is UpdateState.Error -> Card(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Update check failed: ${updateState.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                TextButton(onClick = onRetry) { Text("Retry") }
+            }
+        }
+        else -> Unit
     }
 }
 

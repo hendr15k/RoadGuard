@@ -12,7 +12,6 @@ import com.roadguard.app.domain.model.VehicleDistance
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.abs
 
 class VideoMlAnalyzer(
     @Volatile private var vehicleThreshold: Float = 20f,
@@ -63,24 +62,46 @@ class VideoMlAnalyzer(
     private var lastProcessTime = 0L
     private val processInterval = 200L
 
-    // For distance smoothing and TTC calculation
-    @Volatile
-    private var prevDistance: Float? = null
-    @Volatile
-    private var prevTime: Long = 0
-    @Volatile
-    private var trackedBox: Rect? = null
-    /** When the last frame carrying a detection was captured (frame time, not callback time). */
-    @Volatile
-    private var imageCapturedAtMs: Long = 0
-    /** When a detection was last processed — drives the "vehicle left the frame" gap check. */
-    @Volatile
-    private var vehicleSampleAtMs: Long = 0
-    private val distanceHistory = ArrayDeque<Float>(5)
+    // Shared, JVM-tested tracking (median smoothing, track identity, TTC).
+    // All of its state is guarded by the tracker's own monitor and every
+    // sample is timestamped with the frame's CAPTURE time, never the
+    // callback instant — see VehicleTracker.
+    private val vehicleTracker = VehicleTracker()
 
-    // Camera parameters (approximate for typical smartphone)
+    // Camera parameters (approximate for typical smartphone) — retained for
+    // the (dead) estimateDistanceUnused copy below; VehiclePipeline is live.
     private var focalLengthPixels = 1500f
     private val vehicleHeightMeters = 1.5f
+
+    /** Dead copy of the distance formula: [VehiclePipeline] is the only live path. */
+    @Suppress("unused")
+    private fun estimateDistanceUnused(boundingBox: Rect, imageHeight: Int): Float {
+        val boxHeight = boundingBox.height().toFloat()
+        val boxBottom = boundingBox.bottom.toFloat()
+
+        if (boxHeight <= 0) return 100f
+
+        // Method 1: Using known object height and camera focal length
+        val distanceByHeight = (focalLengthPixels * vehicleHeightMeters) / boxHeight
+
+        // Method 2: Using position in image (lower in image = closer)
+        val horizonY = imageHeight * 0.4f
+        val groundY = imageHeight.toFloat()
+        val normalizedBottom = (boxBottom - horizonY) / (groundY - horizonY)
+
+        if (normalizedBottom < 0.1f) return 100f
+
+        val distanceByPosition = 5f / maxOf(normalizedBottom, 0.05f)
+
+        // Combine both methods
+        val combinedDistance = if (distanceByHeight > 0 && distanceByHeight < 200f) {
+            distanceByHeight * 0.6f + distanceByPosition * 0.4f
+        } else {
+            distanceByPosition
+        }
+
+        return combinedDistance.coerceIn(3f, 150f)
+    }
 
     @Volatile
     private var closed = false
@@ -131,12 +152,28 @@ class VideoMlAnalyzer(
      * guard lives on the state instead: LaneDetector.reset/detectLanesFromYUV
      * and LaneOffsetWindow.reset/add synchronize on their own monitors, and
      * UfldLaneDetector is @Synchronized end to end.
+     *
+     * The vehicle flows are cleared under the VehicleTracker monitor — the
+     * same monitor that serializes "check token, then publish" on the
+     * callback threads — so a success/failure callback dispatched before the
+     * reset can neither repopulate the track nor resurrect a stale sample,
+     * while a post-reset frame publishes normally. The tracker only holds
+     * its monitor for short arithmetic, so this never stalls the main thread.
+     * Frames that started before the reset are dropped at publish time by
+     * the generation check in analyzeFrameLocked (a reset can only land
+     * between frames here, since this path holds detectorLock throughout,
+     * but the check also covers a reset racing the post-frame callback).
      */
     fun resetDetectionState() {
         laneDetector.reset()
         classicOffsetWindow.reset()
         classicPrevOffset = null
         ufldDetector?.reset()
+        synchronized(vehicleTracker) {
+            vehicleTracker.reset()
+            _laneInfo.value = null
+            _vehicleDistance.value = null
+        }
     }
 
     private fun ensureUfldLoaded(): UfldLaneDetector? {
@@ -187,6 +224,10 @@ class VideoMlAnalyzer(
 
     private fun analyzeFrameLocked(bitmap: Bitmap, height: Int) {
         val currentTime = System.currentTimeMillis()
+        // Generation of this frame: a source switch resetting the state
+        // between frames (or racing the callback) makes this frame's
+        // samples stale; they are dropped at publish/dispatch time below.
+        val dispatchGeneration = vehicleTracker.generation
         if (currentTime - lastProcessTime < processInterval) {
             bitmap.recycle()
             return
@@ -378,16 +419,27 @@ class VideoMlAnalyzer(
             // was captured, and the alert gate expires samples by this value.
             // No same-millisecond guard: the 200 ms throttle already yields one
             // distinct stamp per processed frame.
-            _laneInfo.value = laneSample
+            // A reset while this frame was in flight makes the sample stale:
+            // drop it instead of resurrecting the old source's lane.
+            synchronized(vehicleTracker) {
+                if (vehicleTracker.generation == dispatchGeneration) {
+                    _laneInfo.value = laneSample
+                }
+            }
 
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             // Already inside detectorLock (see analyzeFrame); the re-entrant
             // monitor keeps the existing nesting harmless.
             synchronized(detectorLock) {
                 // `return` here would skip the finally and leak the bitmap.
+                // Atomically check-and-mint so a reset cannot land between
+                // the generation gate and token creation.
                 if (!closed) {
-                    detectVehicles(inputImage, bitmap, height, bitmap.width, currentTime)
-                    handedToMlKit = true
+                    val token = vehicleTracker.newTokenIfGeneration(dispatchGeneration, currentTime)
+                    if (token != null) {
+                        detectVehicles(inputImage, bitmap, height, bitmap.width, token)
+                        handedToMlKit = true
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -397,29 +449,30 @@ class VideoMlAnalyzer(
         }
     }
 
-    private fun detectVehicles(inputImage: InputImage, bitmapToRecycle: Bitmap, imageHeight: Int, imageWidth: Int, capturedAtMs: Long) {
+    private fun detectVehicles(inputImage: InputImage, bitmapToRecycle: Bitmap, imageHeight: Int, imageWidth: Int, token: VehicleTracker.Token) {
         objectDetector.process(inputImage)
             .addOnSuccessListener { detectedObjects ->
                 // Serialize with close() and other in-flight callbacks: frames
                 // can overlap (throttle < ML Kit latency) and the tracking
-                // state below is mutated from callback threads.
+                // state below is mutated from callback threads. Publication
+                // also takes the tracker monitor, so resetDetectionState()
+                // cannot interleave between the token check and the emit.
                 synchronized(detectorLock) {
                     if (closed) return@addOnSuccessListener
-                    processVehicleResult(detectedObjects, imageHeight, imageWidth, capturedAtMs)
+                    processVehicleResult(detectedObjects, imageHeight, imageWidth, token)
                 }
             }
             .addOnFailureListener {
-                // Same as the camera path: dropping the reading without the
-                // tracking state lets the next success inherit a stale history
-                // and report a relative speed/TTC for a vehicle that is gone.
+                // A failure dispatched before a reset (or landing after a
+                // newer frame) is ignored by the tracker: it must not wipe a
+                // track the new source already built.
                 synchronized(detectorLock) {
                     if (closed) return@addOnFailureListener
-                    distanceHistory.clear()
-                    prevDistance = null
-                    prevTime = 0L
-                    trackedBox = null
-                    vehicleSampleAtMs = 0L
-                    _vehicleDistance.value = null
+                    synchronized(vehicleTracker) {
+                        if (vehicleTracker.isCurrent(token) && vehicleTracker.onFailure(token)) {
+                            _vehicleDistance.value = null
+                        }
+                    }
                 }
             }
             .addOnCompleteListener {
@@ -437,9 +490,8 @@ class VideoMlAnalyzer(
         detectedObjects: List<com.google.mlkit.vision.objects.DetectedObject>,
         imageHeight: Int,
         imageWidth: Int,
-        capturedAtMs: Long
+        token: VehicleTracker.Token
     ) {
-        imageCapturedAtMs = capturedAtMs
         // Delegates label- vs geometry-fallback to the JVM-tested VehiclePipeline.
         // The base ML Kit model never emits Vehicle/Car labels (only
         // fashion/food/home/plants/places), so geometry fallback is required.
@@ -450,65 +502,40 @@ class VideoMlAnalyzer(
             )
         }
         val candidate = vehiclePipeline.selectClosestVehicle(detections, imageHeight, imageWidth)
-        var closestVehicle: DetectedVehicle? = null
-        if (candidate != null) {
-            // The frame width decides the pixel focal length — see
-            // VehiclePipeline.focalLengthPixels.
-            val distance = vehiclePipeline.estimateDistance(candidate.boundingBox, imageHeight, imageWidth)
-            closestVehicle = DetectedVehicle(candidate.boundingBox.toRect(), distance, candidate.label)
-        }
-
-        if (closestVehicle != null) {
-            val currentTime = System.currentTimeMillis()
-            vehicleSampleAtMs = currentTime
-            if (!isSameTrackedVehicle(closestVehicle.boundingBox)) {
-                distanceHistory.clear()
-                prevDistance = null
-                prevTime = 0L
+        // Select/estimate are pure; the token check, the tracking update and
+        // the publication happen atomically under the tracker monitor, so a
+        // reset cannot slip between them. All timing inside the tracker is
+        // capture-to-capture (token.capturedAtMs), never callback time.
+        synchronized(vehicleTracker) {
+            if (closed || !vehicleTracker.isCurrent(token)) return
+            val sample = if (candidate != null) {
+                // The frame width decides the pixel focal length — see
+                // VehiclePipeline.focalLengthPixels.
+                val distance = vehiclePipeline.estimateDistance(candidate.boundingBox, imageHeight, imageWidth)
+                vehicleTracker.onDetection(token, candidate.boundingBox, distance)
+            } else {
+                val outcome = vehicleTracker.onNoVehicle(token)
+                if (outcome == VehicleTracker.NoVehicleResult.EXPIRED) {
+                    _vehicleDistance.value = null
+                }
+                null
             }
-            trackedBox = Rect(closestVehicle.boundingBox)
-
-            distanceHistory.addLast(closestVehicle.distance)
-            if (distanceHistory.size > 5) distanceHistory.removeFirst()
-
-            val smoothedDistance = median(distanceHistory)
-            val ttc = calculateTimeToCollision(smoothedDistance, currentTime)
-            val relativeSpeed = calculateRelativeSpeed(smoothedDistance, currentTime)
-
-            prevDistance = smoothedDistance
-            prevTime = currentTime
-
-            _vehicleDistance.value = VehicleDistance(
-                distanceMeters = smoothedDistance,
-                isTooClose = smoothedDistance < vehicleThreshold || ttc < 2.5f,
-                timeToCollision = ttc,
-                relativeSpeed = relativeSpeed,
-                // The FRAME's capture time, not the ML Kit callback instant: the
-                // whole point of the timestamp is to expire detections whose
-                // frames stopped arriving (paused video / stalled pipeline), and
-                // a callback that lands late must not refresh that.
-                timestamp = imageCapturedAtMs
-            )
-        } else {
-            val gapSec = if (vehicleSampleAtMs > 0L) (System.currentTimeMillis() - vehicleSampleAtMs) / 1000f else 0f
-            if (gapSec > 1.5f) {
-                distanceHistory.clear()
-            }
-            if (gapSec > 3f) {
-                _vehicleDistance.value = null
-                prevDistance = null
-                prevTime = 0L
-                trackedBox = null
+            if (sample != null) {
+                _vehicleDistance.value = VehicleDistance(
+                    distanceMeters = sample.distanceMeters,
+                    isTooClose = sample.distanceMeters < vehicleThreshold || sample.timeToCollision < 2.5f,
+                    timeToCollision = sample.timeToCollision,
+                    relativeSpeed = sample.relativeSpeed,
+                    // The FRAME's capture time, not the ML Kit callback instant: the
+                    // whole point of the timestamp is to expire detections whose
+                    // frames stopped arriving (paused video / stalled pipeline), and
+                    // a callback that lands late must not refresh that.
+                    timestamp = sample.timestampMs
+                )
             }
         }
     }
 
-    private fun median(values: Collection<Float>): Float {
-        val sorted = values.sorted()
-        if (sorted.isEmpty()) return 0f
-        val mid = sorted.size / 2
-        return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2f else sorted[mid]
-    }
 
     // === UFLD helpers: points -> domain curves / offset / width ===
     // Mirror of MlDetectionAnalyzer: the video path consumes the same raw
@@ -586,93 +613,6 @@ class VideoMlAnalyzer(
         return (rx - lx).coerceIn(80f, 500f)
     }
 
-    private fun intersectionOverUnion(a: Rect, b: Rect): Float {
-        val left = maxOf(a.left, b.left)
-        val top = maxOf(a.top, b.top)
-        val right = minOf(a.right, b.right)
-        val bottom = minOf(a.bottom, b.bottom)
-        val intersection = maxOf(0, right - left).toFloat() * maxOf(0, bottom - top).toFloat()
-        val union = a.width().toFloat() * a.height().toFloat() +
-            b.width().toFloat() * b.height().toFloat() - intersection
-        return if (union > 0f) intersection / union else 0f
-    }
-
-    private fun isSameTrackedVehicle(box: Rect): Boolean {
-        // Same containment rule as MlDetectionAnalyzer: centre proximity alone
-        // let a newly appearing nearer vehicle inherit the followed car's track.
-        val previous = trackedBox ?: return false
-        if (intersectionOverUnion(previous, box) > 0.15f) return true
-        val dx = abs(previous.centerX() - box.centerX()).toFloat()
-        val dy = abs(previous.centerY() - box.centerY()).toFloat()
-        val tolerance = maxOf(previous.width(), previous.height(), box.width(), box.height()) * 0.35f
-        val contained = box.left >= previous.left && box.right <= previous.right &&
-            box.top >= previous.top && box.bottom <= previous.bottom
-        return contained && dx < tolerance && dy < tolerance
-    }
-
-    /** Dead copy of the distance formula: [VehiclePipeline] is the only live path. */
-    @Suppress("unused")
-    private fun estimateDistanceUnused(boundingBox: Rect, imageHeight: Int): Float {
-        val boxHeight = boundingBox.height().toFloat()
-        val boxBottom = boundingBox.bottom.toFloat()
-        
-        if (boxHeight <= 0) return 100f
-        
-        // Method 1: Using known object height and camera focal length
-        val distanceByHeight = (focalLengthPixels * vehicleHeightMeters) / boxHeight
-        
-        // Method 2: Using position in image (lower in image = closer)
-        val horizonY = imageHeight * 0.4f
-        val groundY = imageHeight.toFloat()
-        val normalizedBottom = (boxBottom - horizonY) / (groundY - horizonY)
-        
-        if (normalizedBottom < 0.1f) return 100f
-        
-        val distanceByPosition = 5f / maxOf(normalizedBottom, 0.05f)
-        
-        // Combine both methods
-        val combinedDistance = if (distanceByHeight > 0 && distanceByHeight < 200f) {
-            distanceByHeight * 0.6f + distanceByPosition * 0.4f
-        } else {
-            distanceByPosition
-        }
-        
-        return combinedDistance.coerceIn(3f, 150f)
-    }
-
-    private fun calculateTimeToCollision(currentDistance: Float, currentTime: Long): Float {
-        val prevDist = prevDistance
-        val prevT = prevTime
-        
-        if (prevDist == null || prevT == 0L || currentTime <= prevT) {
-            return Float.MAX_VALUE
-        }
-        
-        val dt = (currentTime - prevT) / 1000f
-        val distanceDelta = prevDist - currentDistance
-        
-        if (distanceDelta <= 0.1f || dt <= 0f) {
-            return Float.MAX_VALUE
-        }
-        
-        val relativeSpeed = distanceDelta / dt
-        val ttc = currentDistance / relativeSpeed
-        
-        return if (ttc > 0 && ttc < 60f) ttc else Float.MAX_VALUE
-    }
-
-    private fun calculateRelativeSpeed(currentDistance: Float, currentTime: Long): Float {
-        val prevDist = prevDistance
-        val prevT = prevTime
-        
-        if (prevDist == null || prevT == 0L || currentTime <= prevT) {
-            return 0f
-        }
-        
-        val dt = (currentTime - prevT) / 1000f
-        return (prevDist - currentDistance) / dt
-    }
-
     fun close() {
         closed = true
         // serialize with a frame that is still being processed
@@ -690,9 +630,4 @@ class VideoMlAnalyzer(
         }
     }
     
-    private data class DetectedVehicle(
-        val boundingBox: Rect,
-        val distance: Float,
-        val label: String
-    )
 }

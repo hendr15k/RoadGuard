@@ -1,6 +1,7 @@
 package com.roadguard.app.domain.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -71,8 +72,15 @@ class HudTimelineTest {
     @Test
     fun theHudSharesTheGatesOwnStalenessWindow() {
         // A second, separately tuned window here is how the display and the
-        // alarm drift apart again.
-        assertTrue(AlertPolicy.STALE_MS > 0L)
+        // alarm drift apart again: assert the real boundary on both models.
+        val now = 1_000_000L
+        val atEdge = now - AlertPolicy.STALE_MS
+        assertTrue(VehicleDistance(12f, false, timestamp = atEdge).isFresh(now))
+        assertTrue(LaneInfo(confidence = 0.9f, timestamp = atEdge).isFresh(now))
+        assertFalse(VehicleDistance(12f, false, timestamp = atEdge - 1).isFresh(now))
+        assertFalse(LaneInfo(confidence = 0.9f, timestamp = atEdge - 1).isFresh(now))
+        assertFalse(VehicleDistance(12f, false, timestamp = now + 1).isFresh(now))
+        assertFalse(LaneInfo(confidence = 0.9f, timestamp = now + 1).isFresh(now))
     }
 
     @Test

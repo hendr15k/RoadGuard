@@ -60,8 +60,10 @@ class VehiclePipelineTest {
         val objects = listOf(fakeObject(box = box(), labels = emptyList()))
         val closest = pipeline.selectClosestVehicle(objects, imageHeight = 600)
         val distance = pipeline.estimateDistance(closest!!.boundingBox, imageHeight = 600)
-        assertEquals(true, distance in 3f..150f)
-        assertEquals(false, distance == 100f)
+        // Pinned formula, not just the clamp range: focal=1500*600/1920=468.75,
+        // height term 468.75*1.5/200=3.515625, bottom 400 -> normalized
+        // (400-240)/(600-240)=4/9 -> position term 5/(4/9)=11.25; 0.6/0.4 mix.
+        assertEquals(6.609375f, distance, 0.01f)
     }
 
     @Test

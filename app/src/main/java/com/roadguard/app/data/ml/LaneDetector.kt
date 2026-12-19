@@ -104,6 +104,14 @@ class LaneDetector(
     private var frameCounter = 0
     
     private val vehicleCenterRatio = 0.5f
+    /**
+     * Learned ego-lane width prior in ORIGINAL upright pixels. Resolution
+     * dependent by construction (it is only ever compared against
+     * measurements in that frame); plausibility is frame-relative — see
+     * [ClassicLaneMath.laneWidthBoundsPx]. 0 = unprimed. The default for a
+     * fresh detector is one third of a typical 900 px-wide upright frame;
+     * the first plausible pair re-primes it ([ClassicLaneMath.learnLaneWidth]).
+     */
     private var expectedLaneWidth: Float = 300f
 
     /** Expected lane X in ORIGINAL image coordinates (center-offset fallback). */
@@ -136,8 +144,9 @@ class LaneDetector(
     // A single frame previously allocated ~25 MB (gray, bird's-eye, edges, mask,
     // HSV arrays) — at 5 fps that is >100 MB/s of garbage, which causes heavy GC
     // churn on mid-range devices. All hot buffers are now allocated once and
-    // sized on demand. The detector is driven from a single analyzer thread, so
-    // no synchronization is needed.
+    // sized on demand. Concurrency: detectLanes/detectLanesFromYUV/reset all
+    // synchronize on this detector, so a source-switch reset from the main
+    // thread can never tear these buffers or the history deques mid-frame.
     private var scratchPixels = IntArray(0)
     private var scratchRawGray = IntArray(0)
     private var scratchColorMask = IntArray(0)
@@ -148,45 +157,18 @@ class LaneDetector(
     private var scratchRoadMask = IntArray(0)
 
     /**
-     * Kalman-filtered smoothing for polynomial coefficients. Each coefficient (a, b, c)
-     * is tracked as a scalar with constant-velocity model. Better than EMA because it
-     * adapts to measurement noise and rejects outliers.
+     * Per-side (a, b, c) Kalman triple with the shared jump/re-prime rule.
+     * Extracted to [CoeffTripleKalman] ([ClassicLaneMath]) so the ego-pair
+     * path and the single-lane Hough fallback run the SAME decision instead
+     * of the fallback blending unconditionally and dragging a phantom
+     * middle lane across a lane change.
      */
-    private class CoeffKalman(initial: Float) {
-        var value: Float = initial
-        private var velocity: Float = 0f
-        private var p: Float = 1f
-        private val q: Float = 0.002f   // process noise
-        private val r: Float = 8f       // measurement noise (pixel units)
-
-        fun update(measurement: Float): Float {
-            // Predict
-            value += velocity
-            p += q
-            // Update
-            val k = p / (p + r)
-            val innovation = measurement - value
-            value += k * innovation
-            velocity = 0.7f * velocity + 0.3f * k * innovation
-            p *= (1f - k)
-            return value
-        }
-
-        fun reset(v: Float = 0f) { value = v; velocity = 0f; p = 1f }
-    }
+    private val leftKalman = CoeffTripleKalman()
+    private val rightKalman = CoeffTripleKalman()
+    private var kalmanPrimed = false
 
     // Reused across frames: RANSAC only needs jitter, not a per-call allocation.
     private val ransacRandom = java.util.Random()
-
-    private val leftCoeffA = CoeffKalman(0f)
-    private val leftCoeffB = CoeffKalman(0f)
-    private val leftCoeffC = CoeffKalman(0f)
-    private val rightCoeffA = CoeffKalman(0f)
-    private val rightCoeffB = CoeffKalman(0f)
-    private val rightCoeffC = CoeffKalman(0f)
-    private var kalmanPrimed = false
-    private var leftPrimed = false
-    private var rightPrimed = false
 
     /**
      * Ego-lane width prior in working (BEV-ish) coordinates: an online median
@@ -207,6 +189,15 @@ class LaneDetector(
         val xTop: Float, val xBottom: Float
     )
 
+    /**
+     * @Synchronized on the SAME monitor as [detectLanesFromYUV] and [reset]:
+     * the Bitmap entry point (video path) shares the scratch buffers, the
+     * history deques and the Kalman state with both, and [reset] is issued
+     * from the main thread on a source switch while a frame may be running
+     * on the analyzer thread. Without it a reset could tear that state
+     * mid-frame.
+     */
+    @Synchronized
     fun detectLanes(bitmap: Bitmap): LaneDetectionResult {
         frameCounter++
         val startTime = System.currentTimeMillis()
@@ -329,14 +320,18 @@ class LaneDetector(
         val rightOrig = rightLane?.let { scaleLine(it, scaleX, scaleY) }
 
         val centerOffset = calculateCenterOffset(leftOrig, rightOrig, bitmap.width)
-        val laneWidth = calculateLaneWidth(leftOrig, rightOrig)
+        val laneWidth = calculateLaneWidth(leftOrig, rightOrig, bitmap.width)
 
         val isDriftingLeft = centerOffset < -bitmap.width * 0.04f * (1.5f - sensitivity) && confidence > 0.4f
         val isDriftingRight = centerOffset > bitmap.width * 0.04f * (1.5f - sensitivity) && confidence > 0.4f
 
-        if (laneWidth in 100f..600f) {
-            expectedLaneWidth = expectedLaneWidth * 0.9f + laneWidth * 0.1f
-        }
+        // `laneWidth` is measured in the ORIGINAL upright frame (leftOrig/
+        // rightOrig are already scaled): its plausibility window and the
+        // learned prior are frame-relative fractions of that width, not
+        // absolute pixels — see ClassicLaneMath.laneWidthBoundsPx.
+        expectedLaneWidth = ClassicLaneMath.learnLaneWidth(
+            expectedLaneWidth, laneWidth, bitmap.width
+        )
 
         updateLanePriors(leftLane, rightLane, leftOrig, rightOrig)
 
@@ -471,14 +466,18 @@ class LaneDetector(
 
         // centerOffset/laneWidth are computed in upright display coordinates
         val centerOffset = calculateCenterOffset(leftOrig, rightOrig, uprightW)
-        val laneWidth = calculateLaneWidth(leftOrig, rightOrig)
+        val laneWidth = calculateLaneWidth(leftOrig, rightOrig, uprightW)
 
         val isDriftingLeft = centerOffset < -uprightW * 0.04f * (1.5f - sensitivity) && confidence > 0.4f
         val isDriftingRight = centerOffset > uprightW * 0.04f * (1.5f - sensitivity) && confidence > 0.4f
 
-        if (laneWidth in 100f..600f) {
-            expectedLaneWidth = expectedLaneWidth * 0.9f + laneWidth * 0.1f
-        }
+        // `laneWidth` is measured in the ORIGINAL upright frame (leftOrig/
+        // rightOrig are already scaled): its plausibility window and the
+        // learned prior are frame-relative fractions of that width, not
+        // absolute pixels — see ClassicLaneMath.laneWidthBoundsPx.
+        expectedLaneWidth = ClassicLaneMath.learnLaneWidth(
+            expectedLaneWidth, laneWidth, uprightW
+        )
 
         updateLanePriors(leftLane, rightLane, leftOrig, rightOrig)
 
@@ -538,11 +537,8 @@ class LaneDetector(
         lastRightValid = false
         vpYRatio = 0.5f
         lastGray = null
-        leftCoeffA.reset(); leftCoeffB.reset(); leftCoeffC.reset()
-        rightCoeffA.reset(); rightCoeffB.reset(); rightCoeffC.reset()
+        leftKalman.reset(); rightKalman.reset()
         kalmanPrimed = false
-        leftPrimed = false
-        rightPrimed = false
     }
 
     private fun computePerspectiveMatrix(w: Int, h: Int) {
@@ -571,7 +567,15 @@ class LaneDetector(
             w * 0.15f, h * 1.0f
         )
 
-        val (matrix, _) = computeHomography(srcPoints, dstPoints)
+        val homography = computeHomography(srcPoints, dstPoints)
+        if (homography == null) {
+            // Singular correspondences: no usable warp this frame. Keep the
+            // previous inverse invalid so the warps stay blank and the
+            // projection samples empty instead of back-solving garbage.
+            inverseMatrixValid = false
+            return
+        }
+        val matrix = homography
         for (i in matrix.indices) {
             perspectiveMatrix[i] = matrix[i]
         }
@@ -701,18 +705,22 @@ class LaneDetector(
     /**
      * Map a single point from BEV (bird's-eye-view) coordinates back to the
      * original camera/perspective coordinates. Used to draw lanes in AR.
+     * Returns null when there is no valid inverse or the projection is
+     * singular — callers must drop the point, never fall back to the
+     * unprojected BEV coordinate.
      */
-    private fun mapBevToPerspective(bevX: Float, bevY: Float): Pair<Float, Float> {
-        if (!inverseMatrixValid) return Pair(bevX, bevY)
-        val m = inversePerspectiveMatrix
-        val w = m[6] * bevX + m[7] * bevY + m[8]
-        if (abs(w) < 1e-6f) return Pair(bevX, bevY)
-        val px = (m[0] * bevX + m[1] * bevY + m[2]) / w
-        val py = (m[3] * bevX + m[4] * bevY + m[5]) / w
-        return Pair(px, py)
+    private fun mapBevToPerspective(bevX: Float, bevY: Float): Pair<Float, Float>? {
+        if (!inverseMatrixValid) return null
+        return ClassicLaneMath.applyHomographyPoint(inversePerspectiveMatrix, bevX, bevY)
     }
 
-    private fun computeHomography(src: FloatArray, dst: FloatArray): Pair<FloatArray, Boolean> {
+    /**
+     * Solve the 8x8 homography system for four point correspondences.
+     * Returns null when the system is singular (degenerate trapezoid):
+     * encoding that as diag(0,...,1) made the warps sample srcX=srcY=0
+     * everywhere and the inverse mapping echo BEV points as if projected.
+     */
+    private fun computeHomography(src: FloatArray, dst: FloatArray): FloatArray? {
         val a = Array(8) { FloatArray(8) }
         val b = FloatArray(8)
         
@@ -744,11 +752,7 @@ class LaneDetector(
         }
         
         val h = solveLinearSystem(a, b)
-        return if (h != null) {
-            Pair(floatArrayOf(h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1f), true)
-        } else {
-            Pair(FloatArray(9) { if (it < 8) 0f else 1f }, false)
-        }
+        return h?.let { floatArrayOf(it[0], it[1], it[2], it[3], it[4], it[5], it[6], it[7], 1f) }
     }
 
     private fun solveLinearSystem(a: Array<FloatArray>, b: FloatArray): FloatArray? {
@@ -800,91 +804,31 @@ class LaneDetector(
      * Sample the camera image at every BEV pixel. `perspectiveMatrix` maps
      * camera→BEV, so warping BEV←camera must use its inverse. Using the forward
      * matrix sampled far outside the frame (and flipped vertically), which left
-     * the whole far field black and made lane detection unusable.
+     * the whole far field black and made lane detection unusable. The tap math
+     * (floor origin, rejection of negative subpixel source coordinates) lives
+     * in [ClassicLaneMath.warpBilinearGray].
      */
     private fun applyWarpPerspective(src: IntArray, dst: IntArray, w: Int, h: Int): IntArray {
-        Arrays.fill(dst, 0, w * h, 0)
-        if (!inverseMatrixValid) return dst
-        val m = inversePerspectiveMatrix
-        
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val wInv = m[6] * x + m[7] * y + m[8]
-                // Degenerate homography / points on the vanishing line: skip
-                // instead of producing Infinity or NaN source coordinates.
-                if (abs(wInv) < 1e-6f) continue
-                val srcX = (m[0] * x + m[1] * y + m[2]) / wInv
-                val srcY = (m[3] * x + m[4] * y + m[5]) / wInv
-                
-                val x0 = srcX.toInt()
-                val y0 = srcY.toInt()
-                val fx = srcX - x0
-                val fy = srcY - y0
-                
-                if (x0 >= 0 && x0 < w - 1 && y0 >= 0 && y0 < h - 1) {
-                    val idx00 = y0 * w + x0
-                    val idx10 = y0 * w + x0 + 1
-                    val idx01 = (y0 + 1) * w + x0
-                    val idx11 = (y0 + 1) * w + x0 + 1
-                    
-                    val v00 = src[idx00].toFloat()
-                    val v10 = src[idx10].toFloat()
-                    val v01 = src[idx01].toFloat()
-                    val v11 = src[idx11].toFloat()
-                    
-                    val interpolated = v00 * (1 - fx) * (1 - fy) +
-                                     v10 * fx * (1 - fy) +
-                                     v01 * (1 - fx) * fy +
-                                     v11 * fx * fy
-                    
-                    dst[y * w + x] = interpolated.toInt().coerceIn(0, 255)
-                }
-            }
+        if (!inverseMatrixValid) {
+            dst.fill(0, 0, w * h)
+            return dst
         }
-        
-        return dst
+        return ClassicLaneMath.warpBilinearGray(src, dst, w, h, inversePerspectiveMatrix)
     }
 
     /**
      * Warp the binary "lane-marking color" mask into BEV. Bilinear output is
      * thresholded at 0.5 so a marking survives the interpolation instead of
      * vanishing (the gray path truncates, which would drop every sample where
-     * not all four taps are set).
+     * not all four taps are set). Delegates to [ClassicLaneMath.warpBilinearMask]
+     * for the floor-based, negative-subpixel-safe tap math.
      */
     private fun applyWarpPerspectiveMask(src: IntArray, dst: IntArray, w: Int, h: Int): IntArray {
-        Arrays.fill(dst, 0, w * h, 0)
-        if (!inverseMatrixValid) return dst
-        val m = inversePerspectiveMatrix
-
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val wInv = m[6] * x + m[7] * y + m[8]
-                if (abs(wInv) < 1e-6f) continue
-                val srcX = (m[0] * x + m[1] * y + m[2]) / wInv
-                val srcY = (m[3] * x + m[4] * y + m[5]) / wInv
-                if (!srcX.isFinite() || !srcY.isFinite()) continue
-
-                val x0 = srcX.toInt()
-                val y0 = srcY.toInt()
-                if (x0 < 0 || x0 >= w - 1 || y0 < 0 || y0 >= h - 1) continue
-                val fx = srcX - x0
-                val fy = srcY - y0
-
-                val v00 = src[y0 * w + x0].toFloat()
-                val v10 = src[y0 * w + x0 + 1].toFloat()
-                val v01 = src[(y0 + 1) * w + x0].toFloat()
-                val v11 = src[(y0 + 1) * w + x0 + 1].toFloat()
-
-                val interpolated = v00 * (1 - fx) * (1 - fy) +
-                    v10 * fx * (1 - fy) +
-                    v01 * (1 - fx) * fy +
-                    v11 * fx * fy
-
-                dst[y * w + x] = if (interpolated >= 0.5f) 1 else 0
-            }
+        if (!inverseMatrixValid) {
+            dst.fill(0, 0, w * h)
+            return dst
         }
-
-        return dst
+        return ClassicLaneMath.warpBilinearMask(src, dst, w, h, inversePerspectiveMatrix)
     }
 
     private fun detectEdges(src: IntArray, dst: IntArray, w: Int, h: Int): IntArray {
@@ -1166,18 +1110,15 @@ class LaneDetector(
      * dragged a stale outer-lane prior across 10+ frames.
      */
     private fun applyKalman(raw: RawLane, isLeft: Boolean, w: Int): Triple<Float, Float, Float> {
-        val kfA = if (isLeft) leftCoeffA else rightCoeffA
-        val kfB = if (isLeft) leftCoeffB else rightCoeffB
-        val kfC = if (isLeft) leftCoeffC else rightCoeffC
-        val primed = if (isLeft) leftPrimed else rightPrimed
+        // The shared triple filter carries the jump/re-prime decision
+        // (ClassicLaneMath.kalmanDecision); the Hough fallback feeds the
+        // same class, so both paths re-prime identically on a lane change.
+        val kalman = if (isLeft) leftKalman else rightKalman
         val jumpThreshold = w / 8 * 0.75f
-        if (!primed || abs(raw.c - kfC.value) > jumpThreshold) {
-            kfA.reset(raw.a); kfB.reset(raw.b); kfC.reset(raw.c)
-            if (isLeft) leftPrimed = true else rightPrimed = true
-            if (leftPrimed && rightPrimed) kalmanPrimed = true
-            return Triple(raw.a, raw.b, raw.c)
-        }
-        return Triple(kfA.update(raw.a), kfB.update(raw.b), kfC.update(raw.c))
+        val smoothed = kalman.update(raw.a, raw.b, raw.c, jumpThreshold)
+            ?: Triple(raw.a, raw.b, raw.c)
+        kalmanPrimed = leftKalman.primed && rightKalman.primed
+        return smoothed
     }
 
     private fun buildLaneLine(raw: RawLane, abc: Triple<Float, Float, Float>, w: Int): LaneLine {
@@ -1353,27 +1294,19 @@ class LaneDetector(
         if (perspectiveYEnd - perspectiveYStart < 2f) return null
 
         // === Kalman temporal smoothing ===
-        // First valid frame on each side primes the filter; subsequent frames update.
-        // Smoothing on polynomial coefficients (a, b, c) is more stable than smoothing
-        // the line endpoints because coefficients are invariant to vertical translation
-        // of the curve.
-        val kfA = if (isLeft) leftCoeffA else rightCoeffA
-        val kfB = if (isLeft) leftCoeffB else rightCoeffB
-        val kfC = if (isLeft) leftCoeffC else rightCoeffC
-        val sidePrimed = if (isLeft) leftPrimed else rightPrimed
-        val a: Float
-        val bCoef: Float
-        val cCoef: Float
-        if (!sidePrimed) {
-            kfA.reset(aRaw); kfB.reset(bRaw); kfC.reset(cRaw)
-            a = aRaw; bCoef = bRaw; cCoef = cRaw
-            if (isLeft) leftPrimed = true else rightPrimed = true
-            if (leftPrimed && rightPrimed) kalmanPrimed = true
-        } else {
-            a = kfA.update(aRaw)
-            bCoef = kfB.update(bRaw)
-            cCoef = kfC.update(cRaw)
-        }
+        // Same shared triple filter as the ego-pair path (applyKalman): a
+        // measurement the tracker could never drift to in one frame is a
+        // DIFFERENT marking, so it re-primes instead of blending two lanes
+        // into a phantom middle line. The fallback used to update
+        // unconditionally, recreating exactly the false-drift the pair path
+        // had fixed. Smoothing on polynomial coefficients (a, b, c) is more
+        // stable than smoothing the line endpoints because coefficients are
+        // invariant to vertical translation of the curve.
+        val kalman = if (isLeft) leftKalman else rightKalman
+        val jumpThreshold = w / 8 * 0.75f
+        val smoothedTriple = kalman.update(aRaw, bRaw, cRaw, jumpThreshold) ?: return null
+        val (a, bCoef, cCoef) = smoothedTriple
+        kalmanPrimed = leftKalman.primed && rightKalman.primed
 
         val yStartF = perspectiveYStart
         val yEndF = perspectiveYEnd
@@ -1444,35 +1377,8 @@ class LaneDetector(
         return (baseConf * 0.8f + maskFactor * 0.2f).coerceIn(0.15f, 0.95f)
     }
 
-    private fun scaleLine(line: LaneLine, scaleX: Float, scaleY: Float): LaneLine {
-        val nx1 = line.x1 * scaleX
-        val ny1 = line.y1 * scaleY
-        val nx2 = line.x2 * scaleX
-        val ny2 = line.y2 * scaleY
-        val dx = nx2 - nx1
-        val dy = ny2 - ny1
-        val newLength = sqrt(dx * dx + dy * dy)
-        // For the polynomial x = a·y² + b·y + c, when we scale (x,y) → (x·sX, y·sY),
-        // substituting y = y'/sY and multiplying through by sX gives:
-        //   x' = (a·sX/sY²)·y'² + (b·sX/sY)·y' + c·sX
-        val sYs = scaleY * scaleY
-        return LaneLine(
-            x1 = nx1,
-            y1 = ny1,
-            x2 = nx2,
-            y2 = ny2,
-            angle = line.angle,
-            length = newLength,
-            // curvature ≈ 2·a; under x → sX·x, y → sY·y it scales as (sX / sY²)
-            curvature = line.curvature * scaleX / sYs,
-            valid = line.valid,
-            polyA = line.polyA * scaleX / sYs,
-            polyB = line.polyB * scaleX / scaleY,
-            polyC = line.polyC * scaleX,
-            yStart = line.yStart * scaleY,
-            yEnd = line.yEnd * scaleY
-        )
-    }
+    private fun scaleLine(line: LaneLine, scaleX: Float, scaleY: Float): LaneLine =
+        ClassicLaneMath.scaleLaneLine(line, scaleX, scaleY)
 
     private fun gaussianBlur5x5(src: IntArray, dst: IntArray, w: Int, h: Int): IntArray {
         val kernel = intArrayOf(1, 4, 6, 4, 1, 4, 16, 24, 16, 4, 6, 24, 36, 24, 6, 4, 16, 24, 16, 4, 1, 4, 6, 4, 1)
@@ -1645,7 +1551,9 @@ class LaneDetector(
         for (i in 0 until samples) {
             val y = yStartF + i * dy
             val xBev = a * y * y + b * y + c
-            val (px, py) = mapBevToPerspective(xBev, y)
+            // Singular/degenerate projections are dropped (null), never
+            // echoed back as the unprojected BEV point.
+            val (px, py) = mapBevToPerspective(xBev, y) ?: continue
             // Reject points that fell outside the source image bounds. The old
             // ±1000 px guard let wildly off-frame points through, where the later
             // coerceIn(0, w) clamped them onto a border and faked a lane.
@@ -1706,7 +1614,20 @@ class LaneDetector(
         return vehicleCenter - laneCenter
     }
 
-    private fun calculateLaneWidth(leftLane: LaneLine?, rightLane: LaneLine?): Float {
+    /**
+     * Width measured in the ORIGINAL upright frame (callers pass the scaled
+     * lines), so the clamp bounds are frame-relative fractions of that
+     * width ([ClassicLaneMath.laneWidthBoundsPx]) — the previous absolute
+     * 80..500 px window made plausibility a function of sensor resolution:
+     * a real lane exceeded 500 px on wide streams and a 500 px span passed
+     * as an ego lane on a 640 px thumbnail. BEV-side width learning
+     * ([EgoLaneSelector.observeWidth]) is untouched.
+     */
+    private fun calculateLaneWidth(
+        leftLane: LaneLine?,
+        rightLane: LaneLine?,
+        frameWidth: Int
+    ): Float {
         val left = leftLane?.takeIf { it.valid } ?: return expectedLaneWidth
         val right = rightLane?.takeIf { it.valid } ?: return expectedLaneWidth
 
@@ -1714,71 +1635,20 @@ class LaneDetector(
         val leftX = left.x1 + (left.x2 - left.x1) * yRatio
         val rightX = right.x1 + (right.x2 - right.x1) * yRatio
 
-        return (rightX - leftX).coerceIn(80f, 500f)
+        return ClassicLaneMath.clampLaneWidth(rightX - leftX, frameWidth)
     }
 
+    /**
+     * Delegates to [ClassicLaneMath.smoothLaneLine]: an invalid current
+     * placeholder is returned untouched — it never enters the X history and
+     * is never blended, so a missed frame cannot drag the history average
+     * (or the next good curve) toward the placeholder's zero polynomial.
+     */
     private fun smoothLane(
         current: LaneLine?,
         previous: LaneLine?,
         history: ArrayDeque<Float>
-    ): LaneLine? {
-        if (current == null) {
-            if (previous != null && history.isNotEmpty()) {
-                val avgX = history.average().toFloat()
-                return LaneLine(
-                    x1 = avgX, y1 = previous.y1,
-                    x2 = avgX, y2 = previous.y2,
-                    angle = previous.angle,
-                    length = previous.length,
-                    curvature = previous.curvature,
-                    polyA = previous.polyA, polyB = previous.polyB, polyC = previous.polyC,
-                    yStart = previous.yStart, yEnd = previous.yEnd,
-                    valid = false
-                )
-            }
-            return null
-        }
-
-        val currentX = (current.x1 + current.x2) / 2f
-        history.addLast(currentX)
-        if (history.size > 8) history.removeFirst()
-
-        // Only blend with a VALID previous curve. A missed detection comes back
-        // as a valid=false placeholder whose polynomial is all zeros; blending
-        // that in dragged the first good curve toward x = 0 for a frame.
-        val prev = previous?.takeIf { it.valid } ?: return current
-
-        val baseAlpha = 0.7f
-        // Anchor the span to the CURRENT measurement: the old code blended y1/y2
-        // across frames, so a short curve evaluated at a stale longer span
-        // extrapolated x = a·y²+b·y+c far off-frame (±1000px+) and the HUD /
-        // offset followed the extrapolation instead of the visible marking.
-        val y1 = current.y1
-        val y2 = current.y2
-
-        // Smooth the fitted curve itself, then derive the endpoints from that one
-        // polynomial. Smoothing endpoints and coefficients separately (as before)
-        // left the overlay drawing a different lane than the offset logic used,
-        // and the discarded polyA threw away all curvature.
-        val polyA = current.polyA * baseAlpha + prev.polyA * (1f - baseAlpha)
-        val polyB = current.polyB * baseAlpha + prev.polyB * (1f - baseAlpha)
-        val polyC = current.polyC * baseAlpha + prev.polyC * (1f - baseAlpha)
-        val x1 = polyA * y1 * y1 + polyB * y1 + polyC
-        val x2 = polyA * y2 * y2 + polyB * y2 + polyC
-
-        return LaneLine(
-            x1 = x1,
-            y1 = y1,
-            x2 = x2,
-            y2 = y2,
-            angle = current.angle,
-            length = current.length,
-            curvature = 2f * polyA,
-            valid = current.valid,
-            polyA = polyA, polyB = polyB, polyC = polyC,
-            yStart = y1, yEnd = y2
-        )
-    }
+    ): LaneLine? = ClassicLaneMath.smoothLaneLine(current, previous, history)
 
     private fun ensureCapacity(array: IntArray, size: Int): IntArray {
         return if (array.size >= size) array else IntArray(size)

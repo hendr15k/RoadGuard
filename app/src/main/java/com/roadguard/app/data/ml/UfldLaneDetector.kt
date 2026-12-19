@@ -60,9 +60,15 @@ import kotlin.math.min
  * filesDir/roadguard_models. Input [1,288,800,3] float32, ImageNet-normalized.
  * Output [1,101,56,4] (griding x row-anchors x lanes).
  */
-class UfldLaneDetector(private val context: Context) {
+class UfldLaneDetector(private val context: Context?) {
 
     companion object {
+        /**
+         * Detector without a Context, for pure-JVM tests of the offset-history
+         * / mode-transition seams. The interpreter stays null, so [detect]
+         * returns the empty result; only the state seams are exercised.
+         */
+        internal fun forTest(): UfldLaneDetector = UfldLaneDetector(null)
         const val MODEL_FILE = "ufld_tusimple_float16.tflite"
         const val INPUT_W = 800
         const val INPUT_H = 288
@@ -122,6 +128,116 @@ class UfldLaneDetector(private val context: Context) {
         /** Offset median window in samples (~1.4 s at the 5 Hz analyzer rate). */
         private const val OFFSET_MEDIAN_N = 7
         private const val OFFSET_MEDIAN_MIN = 3
+
+        /**
+         * Pure single-side selection, extracted from the detector instance so
+         * it is testable on the JVM without a Context/Bitmap (the previous
+         * test file reimplemented this logic in a private harness, so a
+         * production change could silently diverge from the tested copy).
+         *
+         * Returns ("L"|"R", points) for the lane with the most points on the
+         * one visible side of the image centre, or null when both sides have
+         * candidates (the pair path owns that case) or none do. Span-gated so
+         * the choice matches the overlay: without the gate a tall curb
+         * fragment on the wrong side could win by point count and the fallback
+         * would mirror a boundary nobody drew.
+         */
+        fun singleSideLaneOf(
+            lanes: Array<LanePoints?>,
+            imgW: Int,
+            frameHeight: Int = 0,
+            hoodFraction: Float
+        ): Pair<String, LanePoints>? {
+            val mid = imgW / 2f
+            var bestL: LanePoints? = null
+            var bestR: LanePoints? = null
+            for (l in lanes) {
+                if (l == null || l.size < MIN_POINTS) continue
+                if (frameHeight > 0 && !LaneGeometry.passesSpanGate(l, frameHeight, hoodFraction)) continue
+                if (l.xBottom < mid) {
+                    if (bestL == null || l.size > bestL.size) bestL = l
+                } else {
+                    if (bestR == null || l.size > bestR.size) bestR = l
+                }
+            }
+            return when {
+                bestL != null && bestR != null -> null // both sides -> pair path owns this
+                bestL != null -> Pair("L", bestL)
+                bestR != null -> Pair("R", bestR)
+                else -> null
+            }
+        }
+
+        /**
+         * The side slot [reAnchor] books paint support/shift against: always
+         * the CHOSEN side, never a centre comparison against the raw
+         * polyline. A crossed-over decoding (chosen-left lane whose xBottom
+         * sits right of centre) must still book as "L" — deriving the side
+         * from xBottom wrote its support into the opposite side's coverage.
+         * [pts]/[frameWidth] are kept in the signature so the test pins the
+         * exact call shape production uses; they are deliberately unused.
+         */
+        internal fun reAnchorSideForTest(
+            pts: LanePoints,
+            isLeft: Boolean,
+            frameWidth: Int
+        ): String {
+            @Suppress("UNUSED_EXPRESSION")
+            run { pts; frameWidth }
+            return if (isLeft) "L" else "R"
+        }
+
+        /**
+         * The [evaluate] body as a pure function, so the confidence contract
+         * (in particular the mirrored cap) is testable on the JVM against the
+         * ACTUAL computed confidence rather than the cap constant alone.
+         * Production [evaluate] delegates here with the detector's live
+         * support/width state; geometry helpers are injected because
+         * [EgoLaneGeometry] is an instance class.
+         */
+        internal fun evaluateConfidence(
+            left: LanePoints?,
+            right: LanePoints?,
+            frameWidth: Int,
+            frameHeight: Int,
+            mirrored: Boolean,
+            hoodFraction: Float,
+            leftSupport: Float,
+            rightSupport: Float,
+            widthOr: () -> Float,
+            centerOffset: (Float, Float) -> Float,
+            singleSideOffset: (Float, Boolean) -> Float
+        ): Pair<Float, Float> {
+            val leftOk = LaneGeometry.passesSpanGate(left, frameHeight, hoodFraction)
+            val rightOk = LaneGeometry.passesSpanGate(right, frameHeight, hoodFraction)
+            val evalRow = LaneGeometry.evalRow(
+                if (leftOk) left!!.yBottom else frameHeight.toFloat(),
+                if (rightOk) right!!.yBottom else frameHeight.toFloat(),
+                frameHeight,
+                hoodFraction
+            )
+            val covL = if (leftOk) LaneGeometry.coverage(left, evalRow, frameHeight, leftSupport) else 0f
+            val covR = if (rightOk) LaneGeometry.coverage(right, evalRow, frameHeight, rightSupport) else 0f
+
+            val offset: Float
+            var conf: Float
+            if (leftOk && rightOk) {
+                val xl = LaneGeometry.fitQuadratic(left!!.x, left.y)?.x(evalRow) ?: left.xBottom
+                val xr = LaneGeometry.fitQuadratic(right!!.x, right.y)?.x(evalRow) ?: right.xBottom
+                offset = centerOffset(xl, xr)
+                val gap = xr - xl
+                val prior = widthOr()
+                val plausibility = (1f - abs(gap - prior) / (0.8f * prior)).coerceIn(0.4f, 1f)
+                conf = 0.45f + 0.5f * ((covL + covR) / 2f) * plausibility
+                if (mirrored) conf = min(conf, MIRROR_CONFIDENCE_CAP)
+            } else {
+                val single = if (leftOk) left!! else right!!
+                val x = LaneGeometry.fitQuadratic(single.x, single.y)?.x(evalRow) ?: single.xBottom
+                offset = singleSideOffset(x, leftOk)
+                conf = min(0.30f + 0.35f * max(covL, covR), MIRROR_CONFIDENCE_CAP)
+            }
+            return Pair(offset, conf.coerceIn(0f, 0.98f))
+        }
     }
 
     data class LanePoints(val x: FloatArray, val y: FloatArray, val index: Int = 0) {
@@ -198,8 +314,31 @@ class UfldLaneDetector(private val context: Context) {
     /** Offset of the last real sample, so a hold does not report "centred". */
     private var currentOffset: Float = 0f
 
-    /** Last ego pair chosen, so a lane change can reset the temporal state. */
+    /**
+     * The ego pair detected on the PREVIOUS frame, or null in single-side mode.
+     *
+     * Single-side frames clear this (see [noteModeTransition]): a pair that
+     * returns after a mirrored stretch must be treated as a fresh pair
+     * selection, not as a continuation of the pre-mirror one — otherwise the
+     * pair-change reset in [detect] never fires and stale EMA/history from
+     * before the mirror leaks into the new pair.
+     */
     private var lastPair: Pair<Int, Int>? = null
+
+    /**
+     * Records a mode transition for [detect]/[singleSide]'s stale-state
+     * handling. Pair -> single-side forgets the pair (so its return is a
+     * fresh selection); single-side -> pair records the new pair.
+     *
+     * Internal (not private) so JVM tests can pin the transition contract
+     * without a Context; production callers are [detect] and [singleSide].
+     */
+    internal fun noteModeTransition(pair: Pair<Int, Int>?) {
+        lastPair = pair
+    }
+
+    /** Test seam: the currently remembered pair (see [noteModeTransition]). */
+    internal fun lastPairForTest(): Pair<Int, Int>? = lastPair
 
     /** Bottom share of the frame covered by the hood: excluded from detection. */
     @Volatile
@@ -216,16 +355,17 @@ class UfldLaneDetector(private val context: Context) {
     @Synchronized
     fun loadModel(fileName: String = MODEL_FILE) {
         try {
+            val ctx = context ?: return
             // Bundled asset first (shipped in the APK since the model swap),
             // downloaded file as fallback for updates without reinstall.
             val assetBuffer: MappedByteBuffer? = try {
-                org.tensorflow.lite.support.common.FileUtil.loadMappedFile(context, fileName)
+                org.tensorflow.lite.support.common.FileUtil.loadMappedFile(ctx, fileName)
             } catch (e: Exception) {
                 android.util.Log.i("UfldLaneDetector", "no bundled asset, trying download dir")
                 null
             }
             val buffer: MappedByteBuffer = assetBuffer ?: run {
-                val modelFile = File(File(context.filesDir, ModelDownloader.MODEL_DIR), fileName)
+                val modelFile = File(File(ctx.filesDir, ModelDownloader.MODEL_DIR), fileName)
                 if (!modelFile.exists()) {
                     android.util.Log.w("UfldLaneDetector", "model missing")
                     return
@@ -514,9 +654,9 @@ class UfldLaneDetector(private val context: Context) {
                     leftSupport = 1f
                     rightSupport = 1f
                 }
-                lastPair = pair
-                val left = reAnchor(lanes[li]!!, bitmap)
-                val right = reAnchor(lanes[ri]!!, bitmap)
+                noteModeTransition(pair)
+                val left = reAnchor(lanes[li]!!, bitmap, isLeft = true)
+                val right = reAnchor(lanes[ri]!!, bitmap, isLeft = false)
                 val leftSm = smooth("L", left)
                 val rightSm = smooth("R", right)
                 val (rawOffset, conf) = evaluate(leftSm, rightSm, bitmap.width, bitmap.height, mirrored = false)
@@ -567,7 +707,12 @@ class UfldLaneDetector(private val context: Context) {
         leftSupport = 1f
         rightSupport = 1f
         egoGeometry.clearHeldPair()
-        val pts = reAnchor(rawPts, bitmap)
+        // Forget the pair slot too (see noteModeTransition): when a pair
+        // returns after this mirrored stretch it must be a fresh selection,
+        // not a "continuation" of the pre-mirror pair that would skip the
+        // pair-change reset above.
+        noteModeTransition(null)
+        val pts = reAnchor(rawPts, bitmap, isLeft = side == "L")
         val width = egoGeometry.widthOr(bitmap.width)
         val shiftedX = FloatArray(pts.size) { i ->
             egoGeometry.oppositeBoundaryX(pts.x[i], side == "L", bitmap.width)
@@ -598,9 +743,14 @@ class UfldLaneDetector(private val context: Context) {
      * width, present on every frame of a clip). The correction is applied only
      * when it improves how well the curve sits on paint, so a frame without
      * visible markings keeps the model's own output.
+     *
+     * @param isLeft the CHOSEN side of this boundary (pair slot or single-side
+     *   fallback side), never re-derived from the raw polyline: a crossed-over
+     *   decoding (left lane bottom right of centre) must still book its paint
+     *   support against the left side, or coverage for both sides is judged
+     *   against the other lane's paint.
      */
-    private fun reAnchor(pts: LanePoints, bitmap: Bitmap): LanePoints {
-        val isLeftSide = pts.xBottom < bitmap.width / 2f
+    private fun reAnchor(pts: LanePoints, bitmap: Bitmap, isLeft: Boolean): LanePoints {
         // Measure in IMAGE pixels; the renderer maps them onto the model-grid
         // mask itself, so the mask is baked once per frame and never per sample.
         val (deviation, supportBefore) = markingMeasurer.measure(pts.x, pts.y, bitmap.width, bitmap.height, hoodFraction)
@@ -615,7 +765,7 @@ class UfldLaneDetector(private val context: Context) {
                 supportAfter = s
             }
         }
-        if (isLeftSide) {
+        if (isLeft) {
             leftSupport = supportAfter
             lastShiftLeft = if (corrected === pts) 0f else deviation
         } else {
@@ -638,56 +788,58 @@ class UfldLaneDetector(private val context: Context) {
         frameWidth: Int,
         frameHeight: Int,
         mirrored: Boolean
-    ): Pair<Float, Float> {
-        val leftOk = LaneGeometry.passesSpanGate(left, frameHeight, hoodFraction)
-        val rightOk = LaneGeometry.passesSpanGate(right, frameHeight, hoodFraction)
-        val evalRow = LaneGeometry.evalRow(
-            if (leftOk) left!!.yBottom else frameHeight.toFloat(),
-            if (rightOk) right!!.yBottom else frameHeight.toFloat(),
-            frameHeight,
-            hoodFraction
-        )
-        val covL = if (leftOk) LaneGeometry.coverage(left, evalRow, frameHeight, leftSupport) else 0f
-        val covR = if (rightOk) LaneGeometry.coverage(right, evalRow, frameHeight, rightSupport) else 0f
-
-        val offset: Float
-        var conf: Float
-        if (leftOk && rightOk) {
-            val xl = LaneGeometry.fitQuadratic(left!!.x, left.y)?.x(evalRow) ?: left.xBottom
-            val xr = LaneGeometry.fitQuadratic(right!!.x, right.y)?.x(evalRow) ?: right.xBottom
-            offset = egoGeometry.centerOffset(xl, xr, frameWidth)
-            val gap = xr - xl
-            val prior = egoGeometry.widthOr(frameWidth)
-            val plausibility = (1f - abs(gap - prior) / (0.8f * prior)).coerceIn(0.4f, 1f)
-            conf = 0.45f + 0.5f * ((covL + covR) / 2f) * plausibility
-            if (mirrored) conf = min(conf, MIRROR_CONFIDENCE_CAP)
-        } else {
-            val single = if (leftOk) left!! else right!!
-            val x = LaneGeometry.fitQuadratic(single.x, single.y)?.x(evalRow) ?: single.xBottom
-            offset = egoGeometry.singleSideOffset(x, leftOk, frameWidth)
-            conf = min(0.30f + 0.35f * max(covL, covR), MIRROR_CONFIDENCE_CAP)
-        }
-        return Pair(offset, conf.coerceIn(0f, 0.98f))
-    }
+    ): Pair<Float, Float> = evaluateConfidence(
+        left, right, frameWidth, frameHeight, mirrored,
+        hoodFraction, leftSupport, rightSupport,
+        { egoGeometry.widthOr(frameWidth) },
+        { xl, xr -> egoGeometry.centerOffset(xl, xr, frameWidth) },
+        { x, isLeft -> egoGeometry.singleSideOffset(x, isLeft, frameWidth) }
+    )
 
     /**
      * Temporal median of the ego offset — the value the drift gate sees.
      * The raw per-frame offset jitters by several pixels even on a straight
      * road, and a threshold sitting exactly at that noise level produced
      * departure warnings while driving straight.
+     *
+     * Implausible-step veto (shared with the classic path's
+     * [LaneDriftGate.isImplausibleStep]): a raw step larger than half the
+     * measured ego lane cannot be a lateral movement between two samples, it
+     * is a bad detection (mis-paired lanes, a crossed-over decoding). The
+     * UFLD path previously lacked this veto entirely, so one such frame
+     * entered the median directly. On detection the whole history is dropped
+     * AND the jump sample is refused: the median restarts empty and the
+     * gate's history floor ([LaneDriftGate.MIN_HISTORY]) suppresses warnings
+     * until enough fresh, mutually plausible samples exist. Without a
+     * measured lane width no step can be judged and the sample is accepted
+     * exactly as before.
      */
     @Synchronized
-    fun smoothedOffset(rawOffset: Float): Float {
+    fun smoothedOffset(rawOffset: Float): Float = smoothedOffset(rawOffset, measuredLaneWidthPx())
+
+    /**
+     * [smoothedOffset] with an explicitly supplied lane width (px). Internal
+     * seam for JVM tests; production callers use the no-width overload, which
+     * judges against the detector's own measured ego width. Both analyzers
+     * call this same method for the UFLD path, so the veto applies identically
+     * on camera and video.
+     */
+    @Synchronized
+    internal fun smoothedOffset(rawOffset: Float, laneWidthPx: Float): Float {
         // NaN guard mirrors LaneOffsetWindow.add: one non-finite reading would
         // otherwise sit in the history forever (Kotlin sorts NaN as largest)
         // and make every later offset comparison in the gate false.
         if (!rawOffset.isFinite()) return peekSmoothedOffset()
+        val previous = peekSmoothedOffset()
+        if (offsetHistory.isNotEmpty() &&
+            LaneDriftGate.isImplausibleStep(previous, rawOffset, laneWidthPx)
+        ) {
+            offsetHistory.clear()
+            return 0f
+        }
         offsetHistory.addLast(rawOffset)
         while (offsetHistory.size > OFFSET_MEDIAN_N) offsetHistory.removeFirst()
-        val sorted = offsetHistory.filter { it.isFinite() }.sorted()
-        if (sorted.isEmpty()) return 0f
-        return if (sorted.size % 2 == 1) sorted[sorted.size / 2]
-        else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2f
+        return peekSmoothedOffset()
     }
 
     /** True once enough samples exist for the median to mean anything. */
@@ -871,38 +1023,16 @@ class UfldLaneDetector(private val context: Context) {
 
     /**
      * Single-side fallback: the lane with the most points on the one visible
-     * side of the image centre. Returns ("L"|"R", points) or null when both
-     * sides have candidates (the pair path owns that case).
-     *
-     * Span-gated so the choice matches the overlay: without the gate a tall
-     * curb fragment on the wrong side could win by point count and the fallback
-     * would mirror a boundary nobody drew.
+     * side of the image centre. Delegates to the pure companion selection
+     * [singleSideLaneOf] so production and tests exercise the same code.
      */
     internal fun singleSideLane(
         lanes: Array<LanePoints?>,
         imgW: Int,
         frameHeight: Int = 0,
         hoodFraction: Float
-    ): Pair<String, LanePoints>? {
-        val mid = imgW / 2f
-        var bestL: LanePoints? = null
-        var bestR: LanePoints? = null
-        for (l in lanes) {
-            if (l == null || l.size < MIN_POINTS) continue
-            if (frameHeight > 0 && !LaneGeometry.passesSpanGate(l, frameHeight, hoodFraction)) continue
-            if (l.xBottom < mid) {
-                if (bestL == null || l.size > bestL.size) bestL = l
-            } else {
-                if (bestR == null || l.size > bestR.size) bestR = l
-            }
-        }
-        return when {
-            bestL != null && bestR != null -> null // both sides -> pair path owns this
-            bestL != null -> Pair("L", bestL)
-            bestR != null -> Pair("R", bestR)
-            else -> null
-        }
-    }
+    ): Pair<String, LanePoints>? = singleSideLaneOf(lanes, imgW, frameHeight, hoodFraction)
+
 
     data class UfldResult(
         val left: LanePoints?,

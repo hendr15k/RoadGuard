@@ -26,7 +26,7 @@ Driving Safety Assistant for Android
 - Kotlin
 - Jetpack Compose (Material 3)
 - CameraX
-- ML Kit (Lane & Object Detection)
+- ML Kit (Object Detection) and TensorFlow Lite/UFLD (Lane Detection, classic CV fallback)
 - Hilt (Dependency Injection)
 - MVVM + Clean Architecture
 

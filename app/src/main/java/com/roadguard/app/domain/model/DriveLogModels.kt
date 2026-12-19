@@ -22,7 +22,10 @@ data class DriveRecord(
 ) {
     val durationMs: Long get() = (endedAtMs - startedAtMs).coerceAtLeast(0L)
 
-    val totalIncidents: Int get() = laneDepartureCount + collisionCount
+    /** Lane + collision tallies, saturated so huge counts cannot overflow Int. */
+    val totalIncidents: Int
+        get() = (laneDepartureCount.toLong() + collisionCount.toLong())
+            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 
     /** Share of the drive spent under an active warning, 0f..1f. */
     val warningTimeFraction: Float
@@ -80,8 +83,25 @@ data class DriveRecord(
             )
 
         /**
-         * The scoring rule of [DriveSessionStats.safetyScore], recomputed from
-         * explicit bounds so the mapping and the snapshot cannot drift apart.
+         * The one scoring rule, shared by the live HUD
+         * ([DriveSessionStats.safetyScore]) and the persisted
+         * record ([from]) so the two cannot drift apart.
+         *
+         * 100 for a clean drive, falling with the incident *rate*
+         * (not the raw count, so a long motorway stint is not
+         * punished for one slip) and with the severity of
+         * collisions: 100 − 8·(incidents per minute) −
+         * 10·collisions − 10·urgent, clamped to 0..100.
+         *
+         * A zero-duration drive is NOT automatically perfect:
+         * incidents happened on it, so it is scored on severity
+         * alone (100 − 10·collisions − 10·urgent) — a clean
+         * zero-duration drive still reads 100, one with incidents
+         * does not. Penalties accumulate in Long and the rate
+         * penalty is additionally capped at 100, so huge counts
+         * cannot overflow Int before the final clamp; for finite,
+         * realistic counts the truncation of the rate penalty
+         * (`.toInt()`) is exactly as before.
          */
         fun safetyScoreOf(
             startedAtMs: Long,
@@ -91,12 +111,16 @@ data class DriveRecord(
             urgentCollisionCount: Int
         ): Int {
             val durationMs = (endedAtMs - startedAtMs).coerceAtLeast(0L)
-            if (durationMs <= 0L) return 100
-            val minutes = durationMs / 60_000f
-            val totalIncidents = laneDepartureCount + collisionCount
-            val ratePenalty = ((totalIncidents / minutes) * 8f).toInt()
-            val severityPenalty = collisionCount * 10 + urgentCollisionCount * 10
-            return (100 - ratePenalty - severityPenalty).coerceIn(0, 100)
+            val totalIncidents = laneDepartureCount.toLong() + collisionCount.toLong()
+            val severityPenalty = collisionCount.toLong() * 10L + urgentCollisionCount.toLong() * 10L
+            val ratePenalty: Long = if (durationMs <= 0L) {
+                0L
+            } else {
+                val minutes = durationMs / 60_000f
+                ((totalIncidents / minutes) * 8f).toLong()
+            }
+            val cappedRatePenalty = ratePenalty.coerceAtMost(100L)
+            return (100L - cappedRatePenalty - severityPenalty).coerceIn(0L, 100L).toInt()
         }
     }
 }
