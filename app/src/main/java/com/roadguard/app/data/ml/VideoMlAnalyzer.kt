@@ -421,8 +421,10 @@ class VideoMlAnalyzer(
             // distinct stamp per processed frame.
             // A reset while this frame was in flight makes the sample stale:
             // drop it instead of resurrecting the old source's lane.
-            if (vehicleTracker.generation == dispatchGeneration) {
-                _laneInfo.value = laneSample
+            synchronized(vehicleTracker) {
+                if (vehicleTracker.generation == dispatchGeneration) {
+                    _laneInfo.value = laneSample
+                }
             }
 
             val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -430,13 +432,14 @@ class VideoMlAnalyzer(
             // monitor keeps the existing nesting harmless.
             synchronized(detectorLock) {
                 // `return` here would skip the finally and leak the bitmap.
-                // A reset since this frame started invalidates the dispatch:
-                // the token would be born stale anyway, so skip ML Kit and
-                // let the finally recycle (ownership never left this frame).
-                if (!closed && vehicleTracker.generation == dispatchGeneration) {
-                    val token = vehicleTracker.newToken(currentTime)
-                    detectVehicles(inputImage, bitmap, height, bitmap.width, token)
-                    handedToMlKit = true
+                // Atomically check-and-mint so a reset cannot land between
+                // the generation gate and token creation.
+                if (!closed) {
+                    val token = vehicleTracker.newTokenIfGeneration(dispatchGeneration, currentTime)
+                    if (token != null) {
+                        detectVehicles(inputImage, bitmap, height, bitmap.width, token)
+                        handedToMlKit = true
+                    }
                 }
             }
         } catch (e: Exception) {

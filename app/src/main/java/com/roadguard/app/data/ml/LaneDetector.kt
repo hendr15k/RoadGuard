@@ -1116,6 +1116,7 @@ class LaneDetector(
         val kalman = if (isLeft) leftKalman else rightKalman
         val jumpThreshold = w / 8 * 0.75f
         val smoothed = kalman.update(raw.a, raw.b, raw.c, jumpThreshold)
+            ?: Triple(raw.a, raw.b, raw.c)
         kalmanPrimed = leftKalman.primed && rightKalman.primed
         return smoothed
     }
@@ -1303,7 +1304,8 @@ class LaneDetector(
         // invariant to vertical translation of the curve.
         val kalman = if (isLeft) leftKalman else rightKalman
         val jumpThreshold = w / 8 * 0.75f
-        val (a, bCoef, cCoef) = kalman.update(aRaw, bRaw, cRaw, jumpThreshold)
+        val smoothedTriple = kalman.update(aRaw, bRaw, cRaw, jumpThreshold) ?: return null
+        val (a, bCoef, cCoef) = smoothedTriple
         kalmanPrimed = leftKalman.primed && rightKalman.primed
 
         val yStartF = perspectiveYStart

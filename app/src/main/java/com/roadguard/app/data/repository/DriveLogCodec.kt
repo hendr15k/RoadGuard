@@ -37,7 +37,11 @@ object DriveLogCodec {
             // meaningful record — in stored order — instead of
             // losing the whole history to one bad row or crashing
             // on a null dereference in the history screen.
-            parsed.filterNotNull().filter { it.isMeaningful() }
+            val meaningful = parsed.filterNotNull().filter { it.isMeaningful() }
+            // DriveLog.replaceAll documents that input may be oldest-first and
+            // keeps the newest rows. Cap only AFTER ordering, otherwise an
+            // oldest-first blob > cap silently discards the newest drives.
+            meaningful.sortedByDescending { it.startedAtMs }
                 .take(DriveLog.DEFAULT_MAX_ENTRIES)
         } catch (e: Exception) {
             null

@@ -36,7 +36,7 @@ import kotlin.math.abs
  */
 class VehicleTracker {
 
-    /** Identity of one dispatched frame: generation at dispatch + capture time. */
+    /** Identity of one dispatched frame: generation at dispatch + monotonic sequence + capture time. */
     data class Token(val generation: Long, val sequence: Long, val capturedAtMs: Long)
 
     /** One accepted vehicle sample, ready to publish. [timestampMs] is capture time. */
@@ -72,6 +72,7 @@ class VehicleTracker {
         private set
 
     private var sequence = 0L
+    private var lastAcceptedSequence = 0L
     private var prevDistance: Float? = null
     private var prevCaptureMs: Long = 0L
     private var trackedBox: VehicleBox? = null
@@ -84,6 +85,18 @@ class VehicleTracker {
     /** Creates the token for a frame about to be dispatched to ML Kit. */
     fun newToken(capturedAtMs: Long): Token = synchronized(this) {
         Token(generation, ++sequence, capturedAtMs)
+    }
+
+    /**
+     * Atomically checks the dispatch generation and mints the token. The
+     * analyzers use this instead of a generation read followed by [newToken],
+     * so a reset cannot slip in between and hand a pre-reset frame a token
+     * from the new generation.
+     */
+    @Synchronized
+    fun newTokenIfGeneration(expectedGeneration: Long, capturedAtMs: Long): Token? {
+        if (generation != expectedGeneration) return null
+        return Token(generation, ++sequence, capturedAtMs)
     }
 
     /** True while [token] belongs to the current generation (no reset since dispatch). */
@@ -103,6 +116,7 @@ class VehicleTracker {
         prevCaptureMs = 0L
         trackedBox = null
         lastAcceptedCaptureMs = 0L
+        lastAcceptedSequence = 0L
         lastVehicleCaptureMs = 0L
     }
 
@@ -114,7 +128,15 @@ class VehicleTracker {
     @Synchronized
     fun onDetection(token: Token, box: VehicleBox, rawDistanceMeters: Float): Sample? {
         if (!accepts(token)) return null
-        lastAcceptedCaptureMs = token.capturedAtMs
+        if (markAccepted(token)) {
+            // The wall clock stepped backwards (NTP/user change): restart the
+            // timing baseline instead of feeding negative dt into TTC/speed.
+            distanceHistory.clear()
+            prevDistance = null
+            prevCaptureMs = 0L
+            trackedBox = null
+            lastVehicleCaptureMs = 0L
+        }
 
         // Do not blend distance/TTC across different objects. Switching from
         // a far car to a nearer truck otherwise looks like impossible closing
@@ -156,7 +178,14 @@ class VehicleTracker {
     @Synchronized
     fun onNoVehicle(token: Token): NoVehicleResult {
         if (!accepts(token)) return NoVehicleResult.IGNORED_STALE
-        lastAcceptedCaptureMs = token.capturedAtMs
+        if (markAccepted(token)) {
+            distanceHistory.clear()
+            prevDistance = null
+            prevCaptureMs = 0L
+            trackedBox = null
+            lastVehicleCaptureMs = 0L
+            return NoVehicleResult.KEPT
+        }
 
         val gapSec = if (lastVehicleCaptureMs > 0L) {
             (token.capturedAtMs - lastVehicleCaptureMs) / 1000f
@@ -187,7 +216,7 @@ class VehicleTracker {
     @Synchronized
     fun onFailure(token: Token): Boolean {
         if (!accepts(token)) return false
-        lastAcceptedCaptureMs = token.capturedAtMs
+        markAccepted(token)
         distanceHistory.clear()
         prevDistance = null
         prevCaptureMs = 0L
@@ -196,9 +225,25 @@ class VehicleTracker {
         return true
     }
 
-    /** Current generation and strictly newer capture time than any accepted callback. */
+    /**
+     * Current generation, a sequence strictly newer than the last accepted
+     * callback (rejects late out-of-order completions) and not a duplicate
+     * capture instant. Accepted callbacks record the sequence and capture
+     * time in [markAccepted], which returns true when the wall clock stepped
+     * backwards so callers can rebase timing instead of dropping every later
+     * sample forever.
+     */
     private fun accepts(token: Token): Boolean =
-        token.generation == generation && token.capturedAtMs > lastAcceptedCaptureMs
+        token.generation == generation &&
+            token.sequence > lastAcceptedSequence &&
+            token.capturedAtMs != lastAcceptedCaptureMs
+
+    private fun markAccepted(token: Token): Boolean {
+        val clockBackwards = token.capturedAtMs < lastAcceptedCaptureMs
+        lastAcceptedSequence = token.sequence
+        lastAcceptedCaptureMs = token.capturedAtMs
+        return clockBackwards
+    }
 
     private fun median(values: Collection<Float>): Float {
         val sorted = values.sorted()

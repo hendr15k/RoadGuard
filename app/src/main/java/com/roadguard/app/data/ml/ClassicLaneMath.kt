@@ -377,9 +377,9 @@ internal class CoeffTripleKalman {
         b: Float,
         c: Float,
         jumpThreshold: Float
-    ): Triple<Float, Float, Float> {
+    ): Triple<Float, Float, Float>? {
         if (!a.isFinite() || !b.isFinite() || !c.isFinite()) {
-            return if (primed) values else Triple(0f, 0f, 0f)
+            return if (primed) values else null
         }
         return when (ClassicLaneMath.kalmanDecision(primed, c, kfC.value, jumpThreshold)) {
             ClassicLaneMath.KalmanDecision.PRIME -> {

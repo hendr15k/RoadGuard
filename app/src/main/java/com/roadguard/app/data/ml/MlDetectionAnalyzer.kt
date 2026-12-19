@@ -449,8 +449,10 @@ class MlDetectionAnalyzer(
             // A reset (source switch) while this frame was processing makes
             // the sample stale: drop it instead of resurrecting the old
             // source's lane after the flow was cleared.
-            if (vehicleTracker.generation == dispatchGeneration) {
-                _laneInfo.value = laneSample
+            synchronized(vehicleTracker) {
+                if (vehicleTracker.generation == dispatchGeneration) {
+                    _laneInfo.value = laneSample
+                }
             }
 
             // Close must be serialized with a frame still in process: closing
@@ -460,9 +462,13 @@ class MlDetectionAnalyzer(
                     imageProxy.close()
                     return
                 }
-                // Token at dispatch: a reset between here and the callback
-                // (source switch) invalidates this frame's result.
-                val token = vehicleTracker.newToken(currentTime)
+                // Mint the token under the tracker monitor so a reset cannot
+                // slip between the generation check and token creation.
+                val token = vehicleTracker.newTokenIfGeneration(dispatchGeneration, currentTime)
+                if (token == null) {
+                    imageProxy.close()
+                    return
+                }
                 detectVehicles(inputImage, imageProxy, uprightHeight, uprightWidth, token)
             }
         } catch (e: Exception) {

@@ -221,4 +221,39 @@ class VehicleTrackerTest {
         assertEquals(0f, sample.relativeSpeed, 0f)
         assertEquals(Float.MAX_VALUE, sample.timeToCollision, 0f)
     }
+
+    @Test
+    fun tokenMintRejectsAStaleGenerationAtomically() {
+        val tracker = VehicleTracker()
+        val generation = tracker.generation
+        tracker.reset()
+
+        assertNull(
+            "a frame started before reset must not receive a post-reset token",
+            tracker.newTokenIfGeneration(generation, 1_000)
+        )
+        assertNotNull(tracker.newTokenIfGeneration(tracker.generation, 1_200))
+    }
+
+    @Test
+    fun backwardWallClockStepResynchronizesInsteadOfStoppingAllSamples() {
+        val tracker = VehicleTracker()
+        tracker.onDetection(tracker.newToken(10_000), boxAt(0), 30f)
+        tracker.onDetection(tracker.newToken(10_200), boxAt(1), 26f)
+
+        // NTP/user clock steps back one hour: a new frame now has a SMALLER
+        // capture time but a newer sequence. It must be accepted cold rather
+        // than silently dropping every sample until wall time catches up.
+        val afterStep = tracker.onDetection(tracker.newToken(1_000), boxAt(2), 22f)
+        assertNotNull(afterStep)
+        assertEquals(22f, afterStep!!.distanceMeters, 0.001f)
+        assertEquals(0f, afterStep.relativeSpeed, 0f)
+        assertEquals(Float.MAX_VALUE, afterStep.timeToCollision, 0f)
+
+        // Subsequent frames resume normal capture-to-capture TTC.
+        val next = tracker.onDetection(tracker.newToken(1_200), boxAt(3), 20f)
+        assertNotNull(next)
+        assertEquals(21f, next!!.distanceMeters, 0.001f)
+        assertTrue(next.relativeSpeed > 0f)
+    }
 }

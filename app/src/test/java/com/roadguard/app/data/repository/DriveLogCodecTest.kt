@@ -195,8 +195,8 @@ class DriveLogCodecTest {
 
     @Test
     fun deserializationCapsTheLogAtTheDefaultHistorySize() {
-        // Storage bounds the blob, not the parser: a flooded blob
-        // must come back capped, keeping the newest rows.
+        // Storage bounds the blob, not the parser: a flooded blob stored
+        // OLDEST-FIRST must come back capped, keeping the NEWEST rows.
         val rows = (1..40).map { i ->
             """{"startedAtMs":$i,"endedAtMs":${i + 60000},"laneDepartureCount":0,""" +
                 """"collisionCount":0,"urgentCollisionCount":0,"warningTimeMs":0,"safetyScore":100}"""
@@ -206,7 +206,7 @@ class DriveLogCodecTest {
         val restored = DriveLogCodec.deserialize(raw)
 
         assertEquals(DriveLog.DEFAULT_MAX_ENTRIES, restored?.size)
-        assertEquals(1L, restored?.first()?.startedAtMs)
-        assertEquals(30L, restored?.last()?.startedAtMs)
+        assertEquals(40L, restored?.first()?.startedAtMs)
+        assertEquals(11L, restored?.last()?.startedAtMs)
     }
 }

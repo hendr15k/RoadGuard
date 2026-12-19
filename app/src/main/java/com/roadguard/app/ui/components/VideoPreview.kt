@@ -102,8 +102,13 @@ fun VideoPreview(
         val analyzer = videoAnalyzer
         if (analyzer != null) {
             try {
-                runFrameProcessingLoop(context, exoPlayer, analyzer) { degraded ->
-                    frameExtractionDegraded = degraded
+                // Frame extraction/decoding and bitmap scaling are blocking:
+                // keep them off the composition (Main) dispatcher. Only the
+                // player snapshot and the UI status callback hop to Main.
+                withContext(Dispatchers.Default) {
+                    runFrameProcessingLoop(context, exoPlayer, analyzer) { degraded ->
+                        frameExtractionDegraded = degraded
+                    }
                 }
             } finally {
                 frameExtractionDegraded = false
@@ -219,7 +224,7 @@ private suspend fun runFrameProcessingLoop(
                     } catch (e: Exception) {
                         android.util.Log.e("VideoPreview", "Failed to init retriever", e)
                         val outcome = tracker.onFailure()
-                        onDegradedChanged(outcome.degraded)
+                        withContext(Dispatchers.Main) { onDegradedChanged(outcome.degraded) }
                         if (outcome.reinitializeRetriever) {
                             retriever = rebuildRetriever(retriever)
                             retrieverInitialized = false
@@ -243,10 +248,10 @@ private suspend fun runFrameProcessingLoop(
                         }
                         if (handedOff) {
                             tracker.onSuccess()
-                            onDegradedChanged(false)
+                            withContext(Dispatchers.Main) { onDegradedChanged(false) }
                         } else {
                             val outcome = tracker.onFailure()
-                            onDegradedChanged(outcome.degraded)
+                            withContext(Dispatchers.Main) { onDegradedChanged(outcome.degraded) }
                             if (outcome.reinitializeRetriever) {
                                 retriever = rebuildRetriever(retriever)
                                 retrieverInitialized = false

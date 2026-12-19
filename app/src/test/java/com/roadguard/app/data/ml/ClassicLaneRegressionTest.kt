@@ -192,20 +192,20 @@ class ClassicLaneRegressionTest {
         val jumpThreshold = w / 8 * 0.75f // the pair-path formula in LaneDetector
 
         // Prime on the original lane (c = 100).
-        val first = kalman.update(a = 0f, b = 0f, c = 100f, jumpThreshold = jumpThreshold)
+        val first = kalman.update(a = 0f, b = 0f, c = 100f, jumpThreshold = jumpThreshold)!!
         assertEquals(100f, first.third, 0.0001f)
         assertTrue(kalman.primed)
 
         // Small step: blended through the Kalman update — result stays
         // between the old value and the measurement, never equal to either.
-        val small = kalman.update(a = 0f, b = 0f, c = 110f, jumpThreshold = jumpThreshold)
+        val small = kalman.update(a = 0f, b = 0f, c = 110f, jumpThreshold = jumpThreshold)!!
         assertTrue("small step must blend (was ${small.third})", small.third in 100f..110f)
         assertTrue(small.third > 100f && small.third < 110f)
 
         // Lane change: c jumps 200 px. The shared rule re-primes verbatim;
         // the old fallback's unconditional update would have reported a
         // value still near the old lane (phantom middle line).
-        val jumped = kalman.update(a = 0f, b = 0f, c = 310f, jumpThreshold = jumpThreshold)
+        val jumped = kalman.update(a = 0f, b = 0f, c = 310f, jumpThreshold = jumpThreshold)!!
         assertEquals(310f, jumped.third, 0.0001f)
         assertEquals(310f, kalman.values.third, 0.0001f)
     }
@@ -215,10 +215,13 @@ class ClassicLaneRegressionTest {
         val kalman = CoeffTripleKalman()
         val unprimed = kalman.update(Float.NaN, 0f, 100f, jumpThreshold = 75f)
         assertFalse(kalman.primed)
-        assertEquals(Triple(0f, 0f, 0f), unprimed)
+        assertNull(
+            "an unprimed filter must not turn a non-finite measurement into an x=0 lane",
+            unprimed
+        )
 
         kalman.update(0f, 0f, 100f, jumpThreshold = 75f)
-        val kept = kalman.update(0f, Float.POSITIVE_INFINITY, 120f, jumpThreshold = 75f)
+        val kept = kalman.update(0f, Float.POSITIVE_INFINITY, 120f, jumpThreshold = 75f)!!
         assertEquals("a NaN/Inf measurement must not poison the filter", 100f, kept.third, 0.0001f)
     }
 
