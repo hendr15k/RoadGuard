@@ -101,15 +101,22 @@ object LaneGeometry {
      * A plain fit is dragged by a single bad row (a shadow or a crossing
      * marking), and UFLD emits one sample per row, so one mis-decoded row has
      * the same weight as fifteen good ones. Returns null when fewer than three
-     * points survive or the normal equations are singular.
+     * points survive, when the refit on the survivors is singular, or when any
+     * input is non-finite.
+     *
+     * A rejected fit must NEVER be returned: the previous implementation fell
+     * back to the pre-rejection fit, i.e. the exact curve the rejection pass
+     * had just condemned (e.g. a zigzag polyline where every row is an
+     * outlier). Callers measure offset and confidence from this curve, so a
+     * contaminated fallback silently turned condemned evidence into a
+     * measurement.
      */
     fun fitQuadratic(xs: FloatArray, ys: FloatArray): Quadratic? {
         if (xs.size != ys.size || xs.size < 3) return null
+        if (xs.any { !it.isFinite() } || ys.any { !it.isFinite() }) return null
         var keep = BooleanArray(xs.size) { true }
-        var result: Quadratic? = null
         repeat(3) {
-            val fit = leastSquares(xs, ys, keep) ?: return result
-            result = fit
+            val fit = leastSquares(xs, ys, keep) ?: return null
             var changed = false
             var survivors = 0
             val next = BooleanArray(xs.size)
@@ -122,10 +129,18 @@ object LaneGeometry {
                     changed = true
                 }
             }
-            if (!changed || survivors < 3) return result
+            if (!changed) {
+                // Clean fit on the current survivor set: return THIS fit (the
+                // one computed from exactly the rows that survived).
+                return fit
+            }
+            if (survivors < 3) return null
             keep = next
         }
-        return result
+        // Rejection was still pruning on the last pass: judge the final
+        // survivor set with one last fit instead of returning a fit that
+        // still contains rows the previous pass condemned.
+        return leastSquares(xs, ys, keep)
     }
 
     private fun leastSquares(xs: FloatArray, ys: FloatArray, keep: BooleanArray): Quadratic? {

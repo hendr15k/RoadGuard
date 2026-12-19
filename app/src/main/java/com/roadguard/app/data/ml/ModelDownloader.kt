@@ -14,6 +14,15 @@ class ModelDownloader(private val context: Context) {
         const val MODEL_DIR = "roadguard_models"
         const val CURRENT_MODEL_FILE = "ufld_tusimple_float16.tflite"
 
+        /**
+         * True only when the whole announced body arrived and was written.
+         * A stream can EOF before Content-Length without throwing.
+         */
+        fun isCompleteDownload(contentLength: Long, totalBytes: Long, fileBytes: Long): Boolean {
+            if (contentLength >= 0L && totalBytes != contentLength) return false
+            return totalBytes > 0L && fileBytes == totalBytes
+        }
+
         // Only source left: UFLD updates without reinstall. The model ships
         // bundled in assets since the model swap; this is the update channel.
         // (DeepLab/MobileNet entries removed with the old model.)
@@ -75,10 +84,10 @@ class ModelDownloader(private val context: Context) {
                     return@withContext false
                 }
 
+                var totalBytes = 0L
                 connection.inputStream.use { input ->
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(8192)
-                        var totalBytes = 0L
                         var bytesRead: Int
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             totalBytes += bytesRead
@@ -93,6 +102,16 @@ class ModelDownloader(private val context: Context) {
                 }
 
                 if (tempFile.length() <= 0L) return@withContext false
+                // A connection closed early can end the stream without an
+                // IOException; accepting that as a complete model replaced the
+                // working file and deleted its backup.
+                if (!isCompleteDownload(contentLength, totalBytes, tempFile.length())) {
+                    android.util.Log.e(
+                        "ModelDownloader",
+                        "Incomplete download: got $totalBytes of $contentLength bytes, file=${tempFile.length()}"
+                    )
+                    return@withContext false
+                }
 
                 // Move the current model aside instead of deleting it, so a failed
                 // rename cannot leave the app with no model at all.

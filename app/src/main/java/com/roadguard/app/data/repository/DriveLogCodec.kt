@@ -2,6 +2,7 @@ package com.roadguard.app.data.repository
 
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.roadguard.app.domain.model.DriveLog
 import com.roadguard.app.domain.model.DriveRecord
 
 /**
@@ -28,7 +29,16 @@ object DriveLogCodec {
     fun deserialize(raw: String?): List<DriveRecord>? {
         if (raw == null) return null
         return try {
-            gson.fromJson<List<DriveRecord>>(raw, recordListType) ?: emptyList()
+            val parsed = gson.fromJson<List<DriveRecord?>>(raw, recordListType) ?: return emptyList()
+            // A hand-edited or half-written blob can carry null
+            // rows, empty {} rows (Gson fills the constructor
+            // defaults: a meaningless 0/0 epoch drive) and clean
+            // sub-second rows. Per-row filtering keeps every valid
+            // meaningful record — in stored order — instead of
+            // losing the whole history to one bad row or crashing
+            // on a null dereference in the history screen.
+            parsed.filterNotNull().filter { it.isMeaningful() }
+                .take(DriveLog.DEFAULT_MAX_ENTRIES)
         } catch (e: Exception) {
             null
         }

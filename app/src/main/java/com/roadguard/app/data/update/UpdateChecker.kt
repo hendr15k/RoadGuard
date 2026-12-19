@@ -45,43 +45,45 @@ class UpdateChecker @Inject constructor(
 
         apiService.getLatestRelease().fold(
             onSuccess = { release ->
-                Log.d(TAG, "Latest release: ${release.tagName}")
+                // Defensive: getLatestRelease already validates, but never
+                // let a malformed release reach the comparison or the banner.
+                val validationError = release.validationError()
+                if (validationError != null) {
+                    Log.e(TAG, "Rejecting latest release: $validationError")
+                    _updateState.value = UpdateState.Error(validationError)
+                    return@fold
+                }
+                val tagName = release.tagName.orEmpty()
+                val downloadUrl = release.htmlUrl.orEmpty()
+
+                Log.d(TAG, "Latest release: $tagName")
 
                 val currentVersionName = _currentVersion.value
-                val isNewer = isNewerVersion(release.tagName, currentVersionName)
+                val isNewer = isVersionNewer(tagName, currentVersionName)
 
-                Log.d(TAG, "Comparing versions: release=${release.tagName} vs current=$currentVersionName, isNewer=$isNewer")
+                Log.d(TAG, "Comparing versions: release=$tagName vs current=$currentVersionName, isNewer=$isNewer")
 
                 val lastSeenVersion = prefs.getString(KEY_LAST_SEEN_VERSION, null)
-                val wasPreviouslySeen = lastSeenVersion == release.tagName
-                val isDismissed = prefs.getBoolean("${KEY_UPDATE_DISMISSED}_${release.tagName}", false)
+                val wasPreviouslySeen = lastSeenVersion == tagName
+                val isDismissed = prefs.getBoolean("${KEY_UPDATE_DISMISSED}_$tagName", false)
+
+                val info = UpdateInfo(
+                    tagName = tagName,
+                    versionName = release.name.orEmpty().ifEmpty { tagName },
+                    releaseNotes = release.body ?: "New version available",
+                    downloadUrl = downloadUrl,
+                    isNewer = true
+                )
 
                 if (isNewer && !wasPreviouslySeen) {
-                    Log.d(TAG, "New update available: ${release.tagName}")
-                    prefs.edit().putString(KEY_LAST_SEEN_VERSION, release.tagName).apply()
-
-                    _updateState.value = UpdateState.UpdateAvailable(
-                        UpdateInfo(
-                            tagName = release.tagName,
-                            versionName = release.name.orEmpty().ifEmpty { release.tagName },
-                            releaseNotes = release.body ?: "New version available",
-                            downloadUrl = release.htmlUrl,
-                            isNewer = true
-                        )
-                    )
+                    Log.d(TAG, "New update available: $tagName")
+                    prefs.edit().putString(KEY_LAST_SEEN_VERSION, tagName).apply()
+                    _updateState.value = UpdateState.UpdateAvailable(info)
                 } else if (isNewer && wasPreviouslySeen && !isDismissed) {
-                    Log.d(TAG, "Previously seen update still available: ${release.tagName}")
-                    _updateState.value = UpdateState.UpdateAvailable(
-                        UpdateInfo(
-                            tagName = release.tagName,
-                            versionName = release.name.orEmpty().ifEmpty { release.tagName },
-                            releaseNotes = release.body ?: "New version available",
-                            downloadUrl = release.htmlUrl,
-                            isNewer = true
-                        )
-                    )
+                    Log.d(TAG, "Previously seen update still available: $tagName")
+                    _updateState.value = UpdateState.UpdateAvailable(info)
                 } else if (isDismissed) {
-                    Log.d(TAG, "Update ${release.tagName} was dismissed by user")
+                    Log.d(TAG, "Update $tagName was dismissed by user")
                     _updateState.value = UpdateState.UpToDate
                 } else {
                     Log.d(TAG, "App is up to date")
@@ -119,57 +121,6 @@ class UpdateChecker @Inject constructor(
         }
         editor.apply()
         _updateState.value = UpdateState.Idle
-    }
-
-    private fun isNewerVersion(releaseTag: String, currentVersion: String): Boolean {
-        val releaseBuildNumber = extractBuildNumber(releaseTag)
-        val currentBuildNumber = extractBuildNumber(currentVersion)
-
-        return when {
-            releaseBuildNumber > 0 && currentBuildNumber > 0 -> releaseBuildNumber > currentBuildNumber
-            releaseTag.startsWith("build-") && currentVersion.startsWith("v") -> true
-            releaseTag.startsWith("v") && currentVersion.startsWith("build-") -> false
-            else -> compareSemanticVersions(releaseTag, currentVersion) > 0
-        }
-    }
-
-    private fun extractBuildNumber(version: String): Long {
-        val regex = Regex("build[_-]?(\\d+)")
-        val match = regex.find(version)
-        return match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-    }
-
-    private fun compareSemanticVersions(version1: String, version2: String): Int {
-        val v1Numbers = extractVersionNumbers(version1)
-        val v2Numbers = extractVersionNumbers(version2)
-
-        for (i in 0 until maxOf(v1Numbers.size, v2Numbers.size)) {
-            val v1Part = v1Numbers.getOrElse(i) { 0 }
-            val v2Part = v2Numbers.getOrElse(i) { 0 }
-            if (v1Part != v2Part) {
-                return v1Part.compareTo(v2Part)
-            }
-        }
-        return 0
-    }
-
-    private fun extractVersionNumbers(version: String): List<Int> {
-        // Nur zusammenhängende Ziffernblöcke je Segment nehmen. Ein globales
-        // Entfernen aller Nicht-Ziffern ("v1.0.46-46-g3bae404" → "1.0.46463")
-        // verfälschte den Vergleich durch konkatenierte Zahlen.
-        // takeWhile würde das "v"-Präfix fressen ("v1".takeWhile→"" wird
-        // geskippt, "v1.0.46" parst zu [0,46]) — daher führende Buchstaben
-        // strippen und dann den Ziffernblock nehmen.
-        val segments = version.split('.', '-', '+', '_', ' ')
-        val numbers = mutableListOf<Int>()
-        for (segment in segments) {
-            val stripped = segment.dropWhile { !it.isDigit() }
-            val digits = stripped.takeWhile { it.isDigit() }
-            if (digits.isNotEmpty()) {
-                numbers.add(digits.toIntOrNull() ?: 0)
-            }
-        }
-        return numbers
     }
 }
 

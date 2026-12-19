@@ -9,13 +9,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,15 +34,26 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.roadguard.app.data.ml.VideoMlAnalyzer
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * Preview + frame feed for the ML analyzer.
+ *
+ * Concurrency structure: the frame loop runs in a [LaunchedEffect] keyed on
+ * (exoPlayer, videoAnalyzer, videoUri). That single binding is the lifecycle
+ * contract — when the player is released (URI change), the analyzer instance
+ * is swapped, or the composable leaves the tree, Compose cancels the effect
+ * first and only then disposes the player, so the loop can never touch a
+ * released player, submit to a replaced analyzer, or outlive the composition.
+ * Pause is handled inside the loop (each iteration re-reads `isPlaying` on
+ * the main thread), not by starting/stopping a detached job from a listener.
+ */
 @Composable
 fun VideoPreview(
     videoUri: Uri,
@@ -48,10 +62,7 @@ fun VideoPreview(
 ) {
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(true) }
-    // Holder-Pattern: Job ist mutable, mutableStateOf<Job> triggert keine
-    // Recomposition (Job hat keine sinnvolle equals-Implementierung).
-    // Wir brauchen den Job nur intern zum Canceln, nicht als State.
-    val frameProcessorHolder = remember { object { var job: Job? = null } }
+    var frameExtractionDegraded by remember { mutableStateOf(false) }
 
     val exoPlayer = remember(videoUri) {
         ExoPlayer.Builder(context).build().apply {
@@ -62,40 +73,40 @@ fun VideoPreview(
         }
     }
 
-    // Cleanup für ALLES, was mit dem ExoPlayer und dem FrameProcessor zu tun
-    // hat. Vorher: DisposableEffect(Unit) — der lief NUR beim ersten
-    // Disposal, NICHT bei videoUri-Wechsel. Resultat: alter ExoPlayer + alter
-    // FrameProcessor-Job wurden nie freigegeben.
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (playing) {
-                    if (frameProcessorHolder.job == null && videoAnalyzer != null) {
-                        frameProcessorHolder.job = startFrameProcessing(context, exoPlayer, videoAnalyzer)
-                    }
-                } else {
-                    frameProcessorHolder.job?.cancel()
-                    frameProcessorHolder.job = null
-                }
             }
         }
         exoPlayer.addListener(listener)
+        if (exoPlayer.isPlaying) isPlaying = true
 
-        if (exoPlayer.isPlaying && frameProcessorHolder.job == null && videoAnalyzer != null) {
-            frameProcessorHolder.job = startFrameProcessing(context, exoPlayer, videoAnalyzer)
-        }
-
+        // Disposal order is guaranteed by Compose: the LaunchedEffect below —
+        // declared after this DisposableEffect — is torn down (and its job
+        // cancelled) before this onDispose runs, so the frame loop never
+        // reads the player after release(). This block only owns the player.
         onDispose {
             try {
                 exoPlayer.removeListener(listener)
             } catch (_: Exception) {
             }
-            frameProcessorHolder.job?.cancel()
-            frameProcessorHolder.job = null
             try {
                 exoPlayer.release()
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer, videoAnalyzer, videoUri) {
+        val analyzer = videoAnalyzer
+        if (analyzer != null) {
+            try {
+                runFrameProcessingLoop(context, exoPlayer, analyzer) { degraded ->
+                    frameExtractionDegraded = degraded
+                }
+            } finally {
+                frameExtractionDegraded = false
             }
         }
     }
@@ -110,6 +121,18 @@ fun VideoPreview(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        if (frameExtractionDegraded) {
+            Text(
+                text = "Frame extraction retrying…",
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 16.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), shape = RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
 
         IconButton(
             onClick = {
@@ -133,111 +156,141 @@ fun VideoPreview(
     }
 }
 
-private fun startFrameProcessing(
+/**
+ * The frame loop. Bound to the surrounding coroutine scope: cancellation
+ * (pause of the binding, disposal, player/analyzer/URI change) stops it at the
+ * next suspension point and the `finally` releases the retriever. Extraction
+ * failures no longer end the loop — [FrameRecoveryTracker] schedules a bounded
+ * backoff retry and periodically rebuilds the retriever.
+ *
+ * The retriever is touched only from this loop, so switching it needs no
+ * synchronization beyond the loop itself.
+ */
+private suspend fun runFrameProcessingLoop(
     context: Context,
     exoPlayer: ExoPlayer,
-    videoAnalyzer: VideoMlAnalyzer
-): Job {
-    // Eigener Job + Main-Dispatcher-Handle: der Loop muss auf Cancellation
-    // reagieren und darf den ExoPlayer nach release() nicht mehr anfassen.
-    val scope = CoroutineScope(Dispatchers.Default + Job())
-    return scope.launch {
-        val retriever = MediaMetadataRetriever()
-        try {
-            var retrieverInitialized = false
-            val frameInterval = 300L
-            var lastProcessedPosition = -1L
-            var lastFrameTime = 0L
-            var consecutiveFailures = 0
-
-            while (isActive) {
-                // ExoPlayer::isPlaying goes through verifyApplicationThread() and
-                // throws (not "returns false") once the player has been released
-                // — every read below is therefore guarded. `Player.isCommandAvailable`
-                // is the supported way to detect a released instance: after
-                // release() only COMMAND_RELEASE stays available, so the loop
-                // leaves instead of running detached for the rest of the process,
-                // holding its MediaMetadataRetriever and hitting a dead player
-                // every 300 ms.
-                val snapshot = try {
-                    withContext(Dispatchers.Main) {
-                        if (!exoPlayer.isCommandAvailable(Player.COMMAND_RELEASE)) {
-                            return@withContext null
-                        }
-                        Triple(
-                            exoPlayer.currentPosition,
-                            runCatching { exoPlayer.isPlaying }.getOrDefault(false),
-                            exoPlayer.currentMediaItem?.localConfiguration?.uri
-                        )
+    videoAnalyzer: VideoMlAnalyzer,
+    onDegradedChanged: (Boolean) -> Unit
+) {
+    var retriever = MediaMetadataRetriever()
+    var retrieverInitialized = false
+    val tracker = FrameRecoveryTracker()
+    var lastProcessedPosition = -1L
+    var lastFrameTime = 0L
+    try {
+        while (currentCoroutineContext().isActive) {
+            // ExoPlayer::isPlaying goes through verifyApplicationThread() and
+            // throws (not "returns false") once the player has been released
+            // — every read below is therefore guarded. `Player.isCommandAvailable`
+            // is the supported way to detect a released instance: after
+            // release() only COMMAND_RELEASE stays available, so the loop
+            // leaves instead of running detached for the rest of the process,
+            // holding its MediaMetadataRetriever and hitting a dead player
+            // every 300 ms.
+            val snapshot = try {
+                withContext(Dispatchers.Main) {
+                    if (!exoPlayer.isCommandAvailable(Player.COMMAND_RELEASE)) {
+                        return@withContext null
                     }
-                } catch (e: Exception) {
-                    null
+                    Triple(
+                        exoPlayer.currentPosition,
+                        runCatching { exoPlayer.isPlaying }.getOrDefault(false),
+                        exoPlayer.currentMediaItem?.localConfiguration?.uri
+                    )
                 }
-                if (snapshot == null) break
-                val (currentPos, isPlayingNow, currentUri) = snapshot
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (snapshot == null) break
+            val (currentPos, isPlayingNow, currentUri) = snapshot
 
-                if (isPlayingNow) {
-                    if (!retrieverInitialized) {
-                        try {
-                            if (currentUri != null) {
-                                retriever.setDataSource(context, currentUri)
-                                retrieverInitialized = true
-                            }
-                        } catch (e: Exception) {
-                            android.util.Log.e("VideoPreview", "Failed to init retriever", e)
+            var pendingRetryDelayMs: Long? = null
+            if (isPlayingNow) {
+                if (!retrieverInitialized) {
+                    try {
+                        if (currentUri != null) {
+                            retriever.setDataSource(context, currentUri)
+                            retrieverInitialized = true
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.e("VideoPreview", "Failed to init retriever", e)
+                        val outcome = tracker.onFailure()
+                        onDegradedChanged(outcome.degraded)
+                        if (outcome.reinitializeRetriever) {
+                            retriever = rebuildRetriever(retriever)
+                            retrieverInitialized = false
+                        }
+                        pendingRetryDelayMs = outcome.retryDelayMs
                     }
+                }
 
+                if (pendingRetryDelayMs == null && retrieverInitialized) {
                     val currentTime = System.currentTimeMillis()
-                    if (retrieverInitialized && currentPos != lastProcessedPosition && currentTime - lastFrameTime > frameInterval) {
+                    if (currentPos != lastProcessedPosition && currentTime - lastFrameTime > 300L) {
                         lastProcessedPosition = currentPos
                         lastFrameTime = currentTime
-
                         val handedOff = try {
                             extractAndSubmitFrame(retriever, currentPos, videoAnalyzer)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             android.util.Log.e("VideoPreview", "Frame extraction failed", e)
                             false
                         }
-                        // A retriever that keeps failing (unsupported codec,
-                        // removed file) would otherwise re-try the same frame
-                        // forever.
-                        consecutiveFailures = if (handedOff) 0 else consecutiveFailures + 1
-                        if (consecutiveFailures >= MAX_CONSECUTIVE_FRAME_FAILURES) {
-                            android.util.Log.w(
-                                "VideoPreview",
-                                "giving up on frame extraction after $consecutiveFailures failures"
-                            )
-                            break
+                        if (handedOff) {
+                            tracker.onSuccess()
+                            onDegradedChanged(false)
+                        } else {
+                            val outcome = tracker.onFailure()
+                            onDegradedChanged(outcome.degraded)
+                            if (outcome.reinitializeRetriever) {
+                                retriever = rebuildRetriever(retriever)
+                                retrieverInitialized = false
+                            }
+                            pendingRetryDelayMs = outcome.retryDelayMs
                         }
                     }
                 }
+            }
 
-                // delay() is both the pacing and the cancellation point: a plain
-                // `while (true)` (or a loop over a Flow super-collector, where
-                // cancellation is not observed until `collect` returns) would
-                // keep running after the composable was disposed.
-                delay(300L)
-            }
-        } finally {
-            try {
-                retriever.release()
-            } catch (e: Exception) {
-                android.util.Log.e("VideoPreview", "Failed to release retriever", e)
-            }
-            scope.cancel()
+            // delay() is both the pacing and the cancellation point: a plain
+            // `while (true)` (or a loop over a Flow super-collector, where
+            // cancellation is not observed until `collect` returns) would
+            // keep running after the composable was disposed. On failure the
+            // tracker's capped backoff replaces the normal poll interval, so
+            // a permanently broken source is retried at most every
+            // FRAME_RETRY_MAX_DELAY_MS instead of in a tight loop.
+            delay(pendingRetryDelayMs ?: 300L)
+        }
+    } finally {
+        try {
+            retriever.release()
+        } catch (e: Exception) {
+            android.util.Log.e("VideoPreview", "Failed to release retriever", e)
         }
     }
 }
 
-private const val MAX_CONSECUTIVE_FRAME_FAILURES = 5
+/** Releases [old] and returns a fresh, uninitialized retriever. */
+private fun rebuildRetriever(old: MediaMetadataRetriever): MediaMetadataRetriever {
+    try {
+        old.release()
+    } catch (e: Exception) {
+        android.util.Log.e("VideoPreview", "Failed to release retriever", e)
+    }
+    return MediaMetadataRetriever()
+}
 
 /**
  * Extracts one frame, brings it to the analysis geometry and hands it to
  * [videoAnalyzer]. Returns whether a frame was actually submitted (ownership of
  * the bitmap transfers to the analyzer, which recycles it).
  */
-private fun extractAndSubmitFrame(
+private suspend fun extractAndSubmitFrame(
     retriever: MediaMetadataRetriever,
     positionMs: Long,
     videoAnalyzer: VideoMlAnalyzer
@@ -300,7 +353,14 @@ private fun extractAndSubmitFrame(
     // here is a use-after-recycle on many devices. The analyzer
     // releases it in its onComplete listener (or on any early exit).
     try {
+        // A binding change (player/analyzer/URI) or disposal cancels this
+        // coroutine; never hand a frame to an analyzer the caller has already
+        // replaced or closed.
+        currentCoroutineContext().ensureActive()
         videoAnalyzer.analyzeFrame(argbBitmap, argbBitmap.height)
+    } catch (e: CancellationException) {
+        if (!argbBitmap.isRecycled) argbBitmap.recycle()
+        throw e
     } catch (t: Throwable) {
         // The hand-off failed before the analyzer took ownership — release the
         // frame here, otherwise every failed hand-off leaks a 640x360 ARGB

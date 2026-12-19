@@ -141,7 +141,11 @@ val downloadUfldModel by tasks.registering(Exec::class) {
     // file behind and its non-zero exit short-circuits any `&&` chain, so an
     // existence-only guard accepted that file on every later build.
     commandLine("bash", "tools/fetch_ufld_model.sh")
+    inputs.file(layout.projectDirectory.file("tools/fetch_ufld_model.sh"))
     outputs.file(ufldModelFile)
+    // The task is also the validator for a corrupted/truncated existing model;
+    // Gradle's up-to-date check would otherwise skip it after the first run.
+    outputs.upToDateWhen { false }
 }
 tasks.matching { it.name.startsWith("pre") && it.name.endsWith("Build") }.configureEach {
     dependsOn(downloadUfldModel)

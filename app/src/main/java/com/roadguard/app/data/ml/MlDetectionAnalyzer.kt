@@ -14,7 +14,6 @@ import com.roadguard.app.domain.model.VehicleDistance
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.abs
 import kotlin.math.min
 
 class MlDetectionAnalyzer(
@@ -74,23 +73,11 @@ class MlDetectionAnalyzer(
         return buffer
     }
 
-    // For distance smoothing and TTC calculation
-    @Volatile
-    private var prevDistance: Float? = null
-    @Volatile
-    private var prevTime: Long = 0
-    @Volatile
-    private var trackedBox: Rect? = null
-    /** When the last frame carrying a detection was captured (frame time, not callback time). */
-    @Volatile
-    private var imageCapturedAtMs: Long = 0
-    /** When a detection was last processed — drives the "vehicle left the frame" gap check. */
-    @Volatile
-    private var vehicleSampleAtMs: Long = 0
-    // Only ever touched from the single analyzer thread (analyze() is called
-    // serially for one ImageAnalysis use case), unlike the @Volatile fields
-    // above which are also read from ML Kit's callback thread.
-    private val distanceHistory = ArrayDeque<Float>(5)
+    // Shared, JVM-tested tracking (median smoothing, track identity, TTC).
+    // All of its state is guarded by the tracker's own monitor and every
+    // sample is timestamped with the frame's CAPTURE time, never the
+    // callback instant — see VehicleTracker.
+    private val vehicleTracker = VehicleTracker()
     /**
      * Temporal median of classic-CV offsets. The fallback's own per-frame
      * threshold warned on single noisy frames; the smoothed offset here gets
@@ -156,12 +143,26 @@ class MlDetectionAnalyzer(
      * synchronized(detectorLock) instead: the video path holds that lock across
      * a whole slow frame, so acquiring it here would stall the main thread
      * behind an in-flight analysis — the reset would work but the UI would jank.
+     *
+     * The vehicle flows are cleared under the VehicleTracker monitor — the
+     * same monitor that serializes "check token, then publish" on the
+     * callback threads — so a success/failure callback dispatched before the
+     * reset can neither repopulate the track nor resurrect a stale sample,
+     * while a post-reset frame publishes normally. The tracker only holds
+     * its monitor for short arithmetic, so this never stalls the main thread.
+     * A lane sample from a frame that started before the reset is likewise
+     * dropped at publish time (generation check in analyze()).
      */
     fun resetDetectionState() {
         laneDetector.reset()
         classicOffsetWindow.reset()
         classicPrevOffset = null
         ufldDetector?.reset()
+        synchronized(vehicleTracker) {
+            vehicleTracker.reset()
+            _laneInfo.value = null
+            _vehicleDistance.value = null
+        }
     }
 
     private fun ensureUfldLoaded(): UfldLaneDetector? {
@@ -200,6 +201,10 @@ class MlDetectionAnalyzer(
         // Captured before the throttle: the lane sample below is stamped with
         // it further down, where `currentTime` is no longer in scope.
         val currentTime = System.currentTimeMillis()
+        // Generation of this frame: if a source switch resets the state
+        // while this frame is still processing, its lane sample belongs to
+        // the old source and must not be published (checked below).
+        val dispatchGeneration = vehicleTracker.generation
         if (currentTime - lastProcessTime < processInterval) {
             imageProxy.close()
             return
@@ -441,7 +446,12 @@ class MlDetectionAnalyzer(
             // runs on the analysis thread). No same-millisecond guard: the
             // 200 ms throttle above already guarantees one distinct stamp per
             // processed frame, so such a guard would be unreachable.
-            _laneInfo.value = laneSample
+            // A reset (source switch) while this frame was processing makes
+            // the sample stale: drop it instead of resurrecting the old
+            // source's lane after the flow was cleared.
+            if (vehicleTracker.generation == dispatchGeneration) {
+                _laneInfo.value = laneSample
+            }
 
             // Close must be serialized with a frame still in process: closing
             // the detector mid-frame crashes ("Cannot use closed Detector").
@@ -450,7 +460,10 @@ class MlDetectionAnalyzer(
                     imageProxy.close()
                     return
                 }
-                detectVehicles(inputImage, imageProxy, uprightHeight, uprightWidth, currentTime)
+                // Token at dispatch: a reset between here and the callback
+                // (source switch) invalidates this frame's result.
+                val token = vehicleTracker.newToken(currentTime)
+                detectVehicles(inputImage, imageProxy, uprightHeight, uprightWidth, token)
             }
         } catch (e: Exception) {
             // Wenn der synchrone Teil (LaneDetector etc.) crasht, müssen wir
@@ -626,7 +639,7 @@ class MlDetectionAnalyzer(
     }
 
     @SuppressLint("UnsafeOptInUsageError")
-    private fun detectVehicles(inputImage: InputImage, imageProxy: ImageProxy, uprightImageHeight: Int, uprightImageWidth: Int, capturedAtMs: Long) {
+    private fun detectVehicles(inputImage: InputImage, imageProxy: ImageProxy, uprightImageHeight: Int, uprightImageWidth: Int, token: VehicleTracker.Token) {
         // close() läuft IMMER im onCompleteListener, nie synchron davor.
         // So vermeiden wir "trying to use closed ImageProxy"-Crashes, die
         // auftreten, wenn ML Kit noch auf die underlying mediaImage-Buffer
@@ -635,28 +648,27 @@ class MlDetectionAnalyzer(
             .addOnSuccessListener { detectedObjects ->
                 // Serialize with close() and other in-flight callbacks: frames
                 // can overlap (throttle < ML Kit latency) and the tracking
-                // state below is mutated from callback threads.
+                // state below is mutated from callback threads. Publication
+                // also takes the tracker monitor, so resetDetectionState()
+                // cannot interleave between the token check and the emit.
                 synchronized(detectorLock) {
                     if (closed) return@addOnSuccessListener
-                    processVehicleResult(detectedObjects, uprightImageHeight, uprightImageWidth, capturedAtMs)
+                    processVehicleResult(detectedObjects, uprightImageHeight, uprightImageWidth, token)
                 }
             }
             .addOnFailureListener {
                 // closed ist @Volatile, der Read unter Lock serialisiert
                 // zusätzlich gegen einen parallel laufenden Success-Callback.
-                // The tracking state must go with the reading: keeping
-                // prevDistance/prevTime/distanceHistory/trackedBox lets the next
-                // success on a DIFFERENT vehicle inherit the previous one's
-                // history, so a new car's first sample reports a plausible
-                // looking relative speed and TTC computed from stale points.
+                // A failure dispatched before a reset (or landing after a
+                // newer frame) is ignored by the tracker: it must not wipe a
+                // track the new source already built.
                 synchronized(detectorLock) {
                     if (closed) return@addOnFailureListener
-                    distanceHistory.clear()
-                    prevDistance = null
-                    prevTime = 0L
-                    trackedBox = null
-                    vehicleSampleAtMs = 0L
-                    _vehicleDistance.value = null
+                    synchronized(vehicleTracker) {
+                        if (vehicleTracker.isCurrent(token) && vehicleTracker.onFailure(token)) {
+                            _vehicleDistance.value = null
+                        }
+                    }
                 }
             }
             .addOnCompleteListener {
@@ -676,9 +688,8 @@ class MlDetectionAnalyzer(
         detectedObjects: List<com.google.mlkit.vision.objects.DetectedObject>,
         imageHeight: Int,
         imageWidth: Int,
-        capturedAtMs: Long
+        token: VehicleTracker.Token
     ) {
-        imageCapturedAtMs = capturedAtMs
         // Delegates label- vs geometry-fallback to the JVM-tested VehiclePipeline.
         // The base ML Kit model never emits Vehicle/Car labels (only
         // fashion/food/home/plants/places), so geometry fallback is required.
@@ -689,141 +700,43 @@ class MlDetectionAnalyzer(
             )
         }
         val candidate = vehiclePipeline.selectClosestVehicle(detections, imageHeight, imageWidth)
-        var closestVehicle: DetectedVehicle? = null
-        if (candidate != null) {
-            // The frame width decides the pixel focal length — see
-            // VehiclePipeline.focalLengthPixels.
-            val distance = vehiclePipeline.estimateDistance(candidate.boundingBox, imageHeight, imageWidth)
-            closestVehicle = DetectedVehicle(candidate.boundingBox.toRect(), distance, candidate.label)
-        }
-
-        if (closestVehicle != null) {
-            val currentTime = System.currentTimeMillis()
-            vehicleSampleAtMs = currentTime
-            // Do not blend distance/TTC across different objects. Switching from
-            // a far car to a nearer truck otherwise looks like impossible closing
-            // speed and immediately triggers a collision warning.
-            if (!isSameTrackedVehicle(closestVehicle.boundingBox)) {
-                distanceHistory.clear()
-                prevDistance = null
-                prevTime = 0L
+        // Select/estimate are pure; the token check, the tracking update and
+        // the publication happen atomically under the tracker monitor, so a
+        // reset cannot slip between them. All timing inside the tracker is
+        // capture-to-capture (token.capturedAtMs), never callback time.
+        synchronized(vehicleTracker) {
+            if (closed || !vehicleTracker.isCurrent(token)) return
+            val sample = if (candidate != null) {
+                // The frame width decides the pixel focal length — see
+                // VehiclePipeline.focalLengthPixels.
+                val distance = vehiclePipeline.estimateDistance(candidate.boundingBox, imageHeight, imageWidth)
+                vehicleTracker.onDetection(token, candidate.boundingBox, distance)
+            } else {
+                val outcome = vehicleTracker.onNoVehicle(token)
+                if (outcome == VehicleTracker.NoVehicleResult.EXPIRED) {
+                    _vehicleDistance.value = null
+                }
+                null
             }
-            trackedBox = Rect(closestVehicle.boundingBox)
-
-            distanceHistory.addLast(closestVehicle.distance)
-            if (distanceHistory.size > 5) distanceHistory.removeFirst()
-
-            // Median is robust to one-frame bounding-box jitter (mean is not).
-            val smoothedDistance = median(distanceHistory)
-            val ttc = calculateTimeToCollision(smoothedDistance, currentTime)
-            val relativeSpeed = calculateRelativeSpeed(smoothedDistance, currentTime)
-
-            prevDistance = smoothedDistance
-            prevTime = currentTime
-
-            _vehicleDistance.value = VehicleDistance(
-                distanceMeters = smoothedDistance,
-                isTooClose = smoothedDistance < vehicleThreshold || ttc < 2.5f,
-                timeToCollision = ttc,
-                relativeSpeed = relativeSpeed,
-                // The FRAME's capture time, not the ML Kit callback instant: the
-                // alert gate expires a distance sample by this value, and a
-                // callback that lands late (busy device) must not refresh it.
-                timestamp = imageCapturedAtMs
-            )
-        } else {
-            // Kein Vehicle in diesem Frame. prevTime wird BEWUSST nicht
-            // aktualisiert, damit der nächste Frame mit echtem Vehicle
-            // die Zeitdifferenz korrekt messen kann. Wenn jedoch lange
-            // kein Vehicle erkannt wird, soll die History gecleart
-            // werden, um stale Distanzen zu verwerfen.
-            val currentTime = System.currentTimeMillis()
-            val gapSec = if (vehicleSampleAtMs > 0L) (currentTime - vehicleSampleAtMs) / 1000f else 0f
-            if (gapSec > 1.5f) {
-                distanceHistory.clear()
-            }
-            if (gapSec > 3f) {
-                _vehicleDistance.value = null
-                prevDistance = null
-                prevTime = 0L
-                trackedBox = null
+            if (sample != null) {
+                _vehicleDistance.value = VehicleDistance(
+                    distanceMeters = sample.distanceMeters,
+                    isTooClose = sample.distanceMeters < vehicleThreshold || sample.timeToCollision < 2.5f,
+                    timeToCollision = sample.timeToCollision,
+                    relativeSpeed = sample.relativeSpeed,
+                    // The FRAME's capture time, not the ML Kit callback instant: the
+                    // alert gate expires a distance sample by this value, and a
+                    // callback that lands late (busy device) must not refresh it.
+                    timestamp = sample.timestampMs
+                )
             }
         }
-    }
-
-    private fun median(values: Collection<Float>): Float {
-        val sorted = values.sorted()
-        if (sorted.isEmpty()) return 0f
-        val mid = sorted.size / 2
-        return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2f else sorted[mid]
-    }
-
-    private fun intersectionOverUnion(a: Rect, b: Rect): Float {
-        val left = maxOf(a.left, b.left)
-        val top = maxOf(a.top, b.top)
-        val right = minOf(a.right, b.right)
-        val bottom = minOf(a.bottom, b.bottom)
-        val intersection = maxOf(0, right - left).toFloat() * maxOf(0, bottom - top).toFloat()
-        val union = a.width().toFloat() * a.height().toFloat() +
-            b.width().toFloat() * b.height().toFloat() - intersection
-        return if (union > 0f) intersection / union else 0f
-    }
-
-    /**
-     * A fast-approaching vehicle's box grows quickly, so plain IoU drops it and
-     * suppresses the TTC exactly when it matters. Fall back to centre proximity
-     * — but only while the new box does not leave the previous one: a nearer
-     * vehicle entering the frame also sits near the centre, and inheriting that
-     * track blended two objects' distances.
-     */
-    private fun isSameTrackedVehicle(box: Rect): Boolean {
-        val previous = trackedBox ?: return false
-        if (intersectionOverUnion(previous, box) > 0.15f) return true
-        val dx = abs(previous.centerX() - box.centerX()).toFloat()
-        val dy = abs(previous.centerY() - box.centerY()).toFloat()
-        val tolerance = maxOf(previous.width(), previous.height(), box.width(), box.height()) * 0.35f
-        val contained = box.left >= previous.left && box.right <= previous.right &&
-            box.top >= previous.top && box.bottom <= previous.bottom
-        return contained && dx < tolerance && dy < tolerance
     }
 
     /** Dead copy of the distance formula: [VehiclePipeline] is the only live path. */
     @Suppress("unused")
     private fun estimateDistanceUnused(boundingBox: Rect, imageHeight: Int): Float =
         vehiclePipeline.estimateDistance(VehicleBox(boundingBox.left, boundingBox.top, boundingBox.right, boundingBox.bottom), imageHeight)
-
-    private fun calculateTimeToCollision(currentDistance: Float, currentTime: Long): Float {
-        val prevDist = prevDistance
-        val prevT = prevTime
-        
-        if (prevDist == null || prevT == 0L || currentTime <= prevT) {
-            return Float.MAX_VALUE
-        }
-        
-        val dt = (currentTime - prevT) / 1000f // seconds
-        val distanceDelta = prevDist - currentDistance // meters
-        
-        if (distanceDelta <= 0.1f || dt <= 0f) {
-            return Float.MAX_VALUE // Not approaching or invalid
-        }
-        
-        val relativeSpeed = distanceDelta / dt // m/s
-        val ttc = currentDistance / relativeSpeed // seconds
-        
-        return if (ttc > 0 && ttc < 60f) ttc else Float.MAX_VALUE
-    }
-
-    private fun calculateRelativeSpeed(currentDistance: Float, currentTime: Long): Float {
-        val prevDist = prevDistance
-        val prevT = prevTime
-        
-        if (prevDist == null || prevT == 0L || currentTime <= prevT) {
-            return 0f
-        }
-        
-        val dt = (currentTime - prevT) / 1000f
-        return (prevDist - currentDistance) / dt
-    }
 
     fun close() {
         closed = true
@@ -843,9 +756,4 @@ class MlDetectionAnalyzer(
         }
     }
     
-    private data class DetectedVehicle(
-        val boundingBox: Rect,
-        val distance: Float,
-        val label: String
-    )
 }

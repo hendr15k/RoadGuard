@@ -20,6 +20,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -55,6 +57,18 @@ class MainViewModel @Inject constructor(
     init {
         session.start(System.currentTimeMillis())
         _sessionStats.value = session.stats(System.currentTimeMillis())
+        // Evaluate even when no new sample arrives: a stalled pipeline would
+        // otherwise never advance the gate and leave an ACTIVE warning frozen.
+        viewModelScope.launch {
+            while (isActive) {
+                delay(RE_EVALUATE_INTERVAL_MS)
+                reevaluate(currentSettings = settings.value, nowMs = System.currentTimeMillis())
+            }
+        }
+    }
+
+    private companion object {
+        const val RE_EVALUATE_INTERVAL_MS = 500L
     }
 
     /**
@@ -79,6 +93,9 @@ class MainViewModel @Inject constructor(
         session.reset(nowMs)
         _sessionStats.value = session.stats(nowMs)
         _alertHistory.value = session.log()
+        policy.reset()
+        _alertState.value = AlertState.Idle
+        _activeWarning.value = null
     }
 
     /** One-shot vibration/sound event emitted exactly when the gate fires. */

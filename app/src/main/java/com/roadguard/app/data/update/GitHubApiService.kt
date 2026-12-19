@@ -2,7 +2,6 @@ package com.roadguard.app.data.update
 
 import android.content.Context
 import android.util.Log
-import com.google.gson.Gson
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,26 +23,30 @@ class GitHubApiService @Inject constructor(
         // Objekt statt eines Arrays — Parsing unten folgt dem.
         private const val RELEASES_URL = "https://api.github.com/repos/hendr15k/RoadGuard/releases/latest"
 
-        /** Backoff when the 403 carries neither Retry-After nor a reset stamp. */
-        private const val DEFAULT_BACKOFF_MS = 300_000L
+        /**
+         * Backoff when a rate-limit response (403 or 429) carries neither
+         * Retry-After nor a reset stamp. `internal` so the JVM tests assert
+         * the production value itself, not a test-local copy.
+         */
+        internal const val DEFAULT_BACKOFF_MS = 300_000L
     }
 
-    private val gson = Gson()
+    private val rateLimitGate = RateLimitGate()
 
     /**
-     * Timestamp bis zu dem kein erneuter API-Call gemacht werden soll
-     * (GitHub Rate-Limit 403-Handling). In Memory gehalten, geht beim
-     * App-Restart verloren — dann ist der Backoff nur eine Session lang,
-     * das ist akzeptabel.
+     * Fetches the latest published release.
+     *
+     * Rate limits (403 primary, 429 secondary) arm the backoff gate and fail
+     * locally on retry until it expires instead of spending more quota. A
+     * 200 body is parsed via [parseGitHubRelease] and then validated:
+     * missing/blank tag/html_url, an unparseable tag, or a release with no
+     * APK asset (model-only drop) all become failures rather than a
+     * propagated success — the caller must not advertise them.
      */
-    @Volatile
-    private var rateLimitUntilMs: Long = 0L
-
     suspend fun getLatestRelease(): Result<GitHubRelease> = withContext(Dispatchers.IO) {
-        // Backoff-Check: wenn 403 noch "aktiv" ist, gar nicht erst versuchen.
         val now = System.currentTimeMillis()
-        if (now < rateLimitUntilMs) {
-            val remainingSec = (rateLimitUntilMs - now) / 1000
+        if (rateLimitGate.isBlocked(now)) {
+            val remainingSec = rateLimitGate.remainingMs(now) / 1000
             return@withContext Result.failure(
                 Exception("Rate limited. Try again in $remainingSec seconds.")
             )
@@ -65,10 +68,11 @@ class GitHubApiService @Inject constructor(
             connection.readTimeout = 10000
 
             val responseCode = connection.responseCode
-            if (responseCode == 403) {
+            if (isRateLimitStatus(responseCode)) {
                 // GitHub answers a *primary* rate limit with 403 +
-                // X-RateLimit-Reset and no Retry-After at all; only secondary
-                // limits carry Retry-After. See [rateLimitBackoffMs].
+                // X-RateLimit-Reset and no Retry-After at all; secondary
+                // limits arrive as 429 (and 403). Both arms the gate. See
+                // [rateLimitBackoffMs].
                 val nowMs = System.currentTimeMillis()
                 val waitMs = rateLimitBackoffMs(
                     retryAfterSeconds = connection.getHeaderField("Retry-After")?.toLongOrNull(),
@@ -76,9 +80,9 @@ class GitHubApiService @Inject constructor(
                     nowMs = nowMs,
                     defaultMs = DEFAULT_BACKOFF_MS
                 )
-                rateLimitUntilMs = nowMs + waitMs
+                rateLimitGate.blockFor(waitMs, nowMs)
                 val waitSec = waitMs / 1000
-                Log.w(TAG, "Rate limited. Backing off for $waitSec s (until $rateLimitUntilMs)")
+                Log.w(TAG, "Rate limited ($responseCode). Backing off for $waitSec s")
                 return@withContext Result.failure(
                     Exception("Rate limited. Try again in $waitSec seconds.")
                 )
@@ -87,14 +91,15 @@ class GitHubApiService @Inject constructor(
             if (responseCode == HttpURLConnection.HTTP_OK) {
                 val response = connection.inputStream.bufferedReader().use { it.readText() }
                 // /releases/latest liefert ein einzelnes Objekt (kein Array).
-                // Gson gibt bei leerem/ungültigem Body null zurück — das als
-                // Fehler behandeln statt success(null) zu propagieren.
-                val release = try {
-                    gson.fromJson(response, GitHubRelease::class.java)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to parse latest release", e)
-                    null
-                } ?: return@withContext Result.failure(Exception("No releases found"))
+                // Malformed/wrongly-shaped bodies parse to null; a parsed but
+                // incomplete release (missing tag/html_url, no APK asset) is
+                // rejected by validationError() instead of being advertised.
+                val release = parseGitHubRelease(response)
+                    ?: return@withContext Result.failure(Exception("No releases found"))
+                release.validationError()?.let { error ->
+                    Log.e(TAG, "Rejecting latest release: $error")
+                    return@withContext Result.failure(Exception(error))
+                }
                 Result.success(release)
             } else {
                 Log.e(TAG, "HTTP Error: $responseCode")
@@ -108,9 +113,13 @@ class GitHubApiService @Inject constructor(
         }
     }
 
+    /**
+     * Downloads-page URL of the latest valid release, or failure when the
+     * release carries none. Unused by the UI (the banner opens
+     * [GitHubRelease.htmlUrl] directly); kept so no caller can resurrect the
+     * old "success(null)" path.
+     */
     suspend fun getLatestApkUrl(): Result<String> = withContext(Dispatchers.IO) {
-        // Unused: the update banner opens release.htmlUrl. Kept minimal rather
-        // than dressed up as a fix (see the PR's "left" list).
-        getLatestRelease().map { release -> release.htmlUrl }
+        getLatestRelease().map { release -> release.htmlUrl.orEmpty() }
     }
 }

@@ -12,7 +12,9 @@ import org.junit.Test
  *
  * The scoring/width logic moved to [EgoLaneGeometry] (covered by
  * [EgoLaneGeometryTest]); this file keeps the detector-level contract: which
- * lanes are candidates at all, and the single-side fallback.
+ * lanes are candidates at all, and the single-side fallback. All selection
+ * calls go to the production companion method
+ * [UfldLaneDetector.singleSideLaneOf] — no test-side reimplementation.
  */
 class UfldLaneDetectorTest {
 
@@ -53,28 +55,30 @@ class UfldLaneDetectorTest {
     fun singleSideLeftReturnsLeftLane() {
         // Only one lane visible (right occluded): single-side fallback fires.
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, line(467f, 300f), null, null)
-        assertNotNull("single left lane must be found", UfldLaneDetectorForTest().singleSideLane(lanes, 1280))
-        assertEquals("L", UfldLaneDetectorForTest().singleSideLane(lanes, 1280)!!.first)
+        val found = UfldLaneDetector.singleSideLaneOf(lanes, 1280, hoodFraction = 0f)
+        assertNotNull("single left lane must be found", found)
+        assertEquals("L", found!!.first)
     }
 
     @Test
     fun singleSideRightReturnsRightLane() {
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, null, line(935f, 560f), null)
-        assertNotNull(UfldLaneDetectorForTest().singleSideLane(lanes, 1280))
-        assertEquals("R", UfldLaneDetectorForTest().singleSideLane(lanes, 1280)!!.first)
+        val found = UfldLaneDetector.singleSideLaneOf(lanes, 1280, hoodFraction = 0f)
+        assertNotNull(found)
+        assertEquals("R", found!!.first)
     }
 
     @Test
     fun singleSideEmptyWhenNothingVisible() {
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, null, null, null)
-        assertNull(UfldLaneDetectorForTest().singleSideLane(lanes, 1280))
+        assertNull(UfldLaneDetector.singleSideLaneOf(lanes, 1280, hoodFraction = 0f))
     }
 
     @Test
     fun singleSideEmptyWhenBothSidesPresent() {
         // Both sides visible: the pair path owns it, the fallback must stay out.
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, line(467f, 300f), line(935f, 560f), null)
-        assertNull(UfldLaneDetectorForTest().singleSideLane(lanes, 1280))
+        assertNull(UfldLaneDetector.singleSideLaneOf(lanes, 1280, hoodFraction = 0f))
     }
 
     @Test
@@ -82,7 +86,7 @@ class UfldLaneDetectorTest {
         val short = UfldLaneDetector.LanePoints(floatArrayOf(400f, 410f, 420f), floatArrayOf(500f, 560f, 620f))
         val long = line(430f, 380f)
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(short, long, null, null)
-        assertEquals(long.size, UfldLaneDetectorForTest().singleSideLane(lanes, 1280)!!.second.size)
+        assertEquals(long.size, UfldLaneDetector.singleSideLaneOf(lanes, 1280, hoodFraction = 0f)!!.second.size)
     }
 
     @Test
@@ -98,7 +102,7 @@ class UfldLaneDetectorTest {
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, real, stub, null)
         // Frame 720 high: the 40 px stub fails the span gate, so the right
         // side offers nothing and the pair rules say left-only.
-        val found = UfldLaneDetectorForTest().singleSideLane(lanes, 1280, 720)
+        val found = UfldLaneDetector.singleSideLaneOf(lanes, 1280, 720, hoodFraction = 0f)
         assertNotNull(found)
         assertEquals("L", found!!.first)
     }
@@ -110,14 +114,103 @@ class UfldLaneDetectorTest {
             floatArrayOf(400f, 410f, 420f)
         )
         val lanes = arrayOf<UfldLaneDetector.LanePoints?>(null, null, stub, null)
-        assertNull(UfldLaneDetectorForTest().singleSideLane(lanes, 1280, 720))
+        assertNull(UfldLaneDetector.singleSideLaneOf(lanes, 1280, 720, hoodFraction = 0f))
     }
+
     @Test
     fun mirrorCapStaysBelowTheAlertFloor() {
         // A guessed boundary may be drawn but must never raise a warning, so the
         // mirror ceiling has to stay under the gate's confidence floor.
         assertTrue(
             UfldLaneDetector.MIRROR_CONFIDENCE_CAP < LaneDriftGate.MIN_CONFIDENCE
+        )
+    }
+
+    @Test
+    fun mirroredConfidenceFromProductionEvaluateStaysBelowTheGateFloor() {
+        // Strengthened mirror-cap contract: not just the constant, but the
+        // confidence the production evaluate() actually computes for a
+        // mirrored pair must stay at/below the cap and below the gate floor —
+        // and must never warn through LaneDriftGate at any offset.
+        //
+        // Full-span, perfectly plausible pair: uncapped confidence would be
+        // ~0.9, so the cap is what keeps this sample unwarnable.
+        val left = line(300f, 300f)
+        val right = line(900f, 900f)
+        val geometry = EgoLaneGeometry()
+        repeat(10) {
+            geometry.observeWidth(
+                listOf(
+                    EgoLaneGeometry.Lane(1, 300f, 40),
+                    EgoLaneGeometry.Lane(2, 900f, 40)
+                ),
+                1280
+            )
+        }
+        val (_, confMirrored) = UfldLaneDetector.evaluateConfidence(
+            left = left,
+            right = right,
+            frameWidth = 1280,
+            frameHeight = 720,
+            mirrored = true,
+            hoodFraction = 0f,
+            leftSupport = 1f,
+            rightSupport = 1f,
+            widthOr = { geometry.widthOr(1280) },
+            centerOffset = { xl, xr -> geometry.centerOffset(xl, xr, 1280) },
+            singleSideOffset = { x, isLeft -> geometry.singleSideOffset(x, isLeft, 1280) }
+        )
+        assertTrue(
+            "mirrored confidence ($confMirrored) must respect the cap",
+            confMirrored <= UfldLaneDetector.MIRROR_CONFIDENCE_CAP + 1e-6f
+        )
+        assertTrue(
+            "mirrored confidence ($confMirrored) must stay below the alert floor",
+            confMirrored < LaneDriftGate.MIN_CONFIDENCE
+        )
+        // The same pair WITHOUT the mirror flag clears the floor: proves the
+        // cap (not weak evidence) is what suppresses the warning.
+        val (_, confReal) = UfldLaneDetector.evaluateConfidence(
+            left = left,
+            right = right,
+            frameWidth = 1280,
+            frameHeight = 720,
+            mirrored = false,
+            hoodFraction = 0f,
+            leftSupport = 1f,
+            rightSupport = 1f,
+            widthOr = { geometry.widthOr(1280) },
+            centerOffset = { xl, xr -> geometry.centerOffset(xl, xr, 1280) },
+            singleSideOffset = { x, isLeft -> geometry.singleSideOffset(x, isLeft, 1280) }
+        )
+        assertTrue(
+            "the uncapped confidence ($confReal) must clear the floor for this comparison to mean anything",
+            confReal > LaneDriftGate.MIN_CONFIDENCE
+        )
+        // And through the gate itself, at the maximum possible offset:
+        assertFalse(
+            LaneDriftGate.isDriftingLeft(
+                centerOffset = -1280f,
+                frameWidth = 1280,
+                sensitivity = 0.5f,
+                confidence = confMirrored,
+                leftCurveValid = true,
+                rightCurveValid = true,
+                historySize = LaneDriftGate.MIN_HISTORY,
+                laneWidth = geometry.widthOr(1280)
+            )
+        )
+        assertFalse(
+            LaneDriftGate.isDriftingRight(
+                centerOffset = 1280f,
+                frameWidth = 1280,
+                sensitivity = 0.5f,
+                confidence = confMirrored,
+                leftCurveValid = true,
+                rightCurveValid = true,
+                historySize = LaneDriftGate.MIN_HISTORY,
+                laneWidth = geometry.widthOr(1280)
+            )
         )
     }
 
@@ -157,35 +250,5 @@ class UfldLaneDetectorTest {
         // coerceIn(0, bitmap.width) clamped to the frame edge.
         val x = UfldLaneDetector.gridCellToLaneX(1, 1280)
         assertTrue("loc=1 must decode inside the frame, was $x", x > 1f)
-    }
-}
-
-/**
- * singleSideLane is internal to a class that needs a Context; this harness
- * mirrors it exactly so the pure selection is testable on the JVM.
- */
-private class UfldLaneDetectorForTest {
-    fun singleSideLane(
-        lanes: Array<UfldLaneDetector.LanePoints?>, imgW: Int, frameHeight: Int = 0,
-        hoodFraction: Float = 0f
-    ): Pair<String, UfldLaneDetector.LanePoints>? {
-        val mid = imgW / 2f
-        var bestL: UfldLaneDetector.LanePoints? = null
-        var bestR: UfldLaneDetector.LanePoints? = null
-        for (l in lanes) {
-            if (l == null || l.size < 3) continue
-            if (frameHeight > 0 && !LaneGeometry.passesSpanGate(l, frameHeight, hoodFraction)) continue
-            if (l.xBottom < mid) {
-                if (bestL == null || l.size > bestL.size) bestL = l
-            } else {
-                if (bestR == null || l.size > bestR.size) bestR = l
-            }
-        }
-        return when {
-            bestL != null && bestR != null -> null
-            bestL != null -> Pair("L", bestL)
-            bestR != null -> Pair("R", bestR)
-            else -> null
-        }
     }
 }

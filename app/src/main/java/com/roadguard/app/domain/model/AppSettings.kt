@@ -36,22 +36,35 @@ data class AppSettings(
  * prefs predate some of these bounds (and nothing stopped a hand-edited prefs
  * XML), so an unclamped 500 m following distance used to silently extend the
  * collision range via AlertPolicy.collisionRangeFor.
+ *
+ * Non-finite values (NaN, ±Infinity) are not clamped but replaced by their
+ * defaults: `coerceIn` compares with `<`/`>`, and NaN compares false against
+ * both bounds, so a NaN would survive `coerceIn` untouched and poison every
+ * downstream comparison. Finite values still clamp into the window.
  */
 fun AppSettings.sanitized(): AppSettings = copy(
-    minFollowingDistanceMeters = minFollowingDistanceMeters.coerceIn(
-        AppSettings.MIN_FOLLOWING_DISTANCE_M,
-        AppSettings.MAX_FOLLOWING_DISTANCE_M
-    ),
-    laneDepartureSensitivity = laneDepartureSensitivity.coerceIn(
-        AppSettings.MIN_SENSITIVITY,
-        AppSettings.MAX_SENSITIVITY
-    ),
-    alertRepeatSeconds = alertRepeatSeconds.coerceIn(
-        AppSettings.MIN_REPEAT_SECONDS,
-        AppSettings.MAX_REPEAT_SECONDS
-    ),
-    hoodFraction = hoodFraction.coerceIn(
-        AppSettings.MIN_HOOD_FRACTION,
-        AppSettings.MAX_HOOD_FRACTION
-    )
+    minFollowingDistanceMeters = minFollowingDistanceMeters.finiteOrDefault(20f)
+        .coerceIn(
+            AppSettings.MIN_FOLLOWING_DISTANCE_M,
+            AppSettings.MAX_FOLLOWING_DISTANCE_M
+        ),
+    laneDepartureSensitivity = laneDepartureSensitivity.finiteOrDefault(0.5f)
+        .coerceIn(
+            AppSettings.MIN_SENSITIVITY,
+            AppSettings.MAX_SENSITIVITY
+        ),
+    alertRepeatSeconds = alertRepeatSeconds.finiteOrDefault(3f)
+        .coerceIn(
+            AppSettings.MIN_REPEAT_SECONDS,
+            AppSettings.MAX_REPEAT_SECONDS
+        ),
+    hoodFraction = hoodFraction.finiteOrDefault(AppSettings.DEFAULT_HOOD_FRACTION)
+        .coerceIn(
+            AppSettings.MIN_HOOD_FRACTION,
+            AppSettings.MAX_HOOD_FRACTION
+        )
 )
+
+/** The value itself when finite, [default] for NaN and ±Infinity. */
+private fun Float.finiteOrDefault(default: Float): Float =
+    if (isFinite()) this else default

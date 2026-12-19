@@ -2,10 +2,12 @@ package com.roadguard.app.ui.screens
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +40,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
+import com.google.accompanist.permissions.PermissionStatus
 import java.util.concurrent.Executors
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
@@ -335,22 +338,37 @@ fun MainScreen(
                         .align(Alignment.TopCenter)
                         .padding(top = 48.dp)
                 )
-
-                FloatingActionButton(
-                    onClick = { videoPickerLauncher.launch("video/*") },
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(16.dp),
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    Icon(Icons.Default.VideoLibrary, contentDescription = "Video Mode", tint = Color.White)
-                }
             }
             else -> {
+                val denied = cameraPermissionState.status as? PermissionStatus.Denied
+                val permanentlyDenied = denied != null && !denied.shouldShowRationale
                 PermissionRequest(
                     onRequestPermission = { cameraPermissionState.launchPermissionRequest() },
+                    permanentlyDenied = permanentlyDenied,
+                    onOpenSettings = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+        }
+
+        // Video analysis does not need the camera permission: keep the entry
+        // point reachable on the permission screen too.
+        if (!(showVideoPicker && videoUri != null)) {
+            FloatingActionButton(
+                onClick = { videoPickerLauncher.launch("video/*") },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(16.dp),
+                containerColor = MaterialTheme.colorScheme.surface
+            ) {
+                Icon(Icons.Default.VideoLibrary, contentDescription = "Video Mode", tint = Color.White)
             }
         }
 
@@ -389,6 +407,7 @@ fun MainScreen(
         UpdateBanner(
             updateState = updateState,
             onDismiss = { updateViewModel.dismissUpdate() },
+            onRetry = { updateViewModel.checkForUpdates() },
             modifier = Modifier.align(Alignment.TopCenter)
         )
     }
@@ -454,7 +473,9 @@ fun CameraPreview(
         }
         var boundAnalysis: ImageAnalysis? = null
         val mainExecutor = ContextCompat.getMainExecutor(context)
+        val active = java.util.concurrent.atomic.AtomicBoolean(true)
         val listener = Runnable {
+            if (!active.get()) return@Runnable
             try {
                 val cameraProviderInstance = cameraProviderFuture.get()
                 val preview = Preview.Builder().build().also {
@@ -483,6 +504,7 @@ fun CameraPreview(
         cameraProviderFuture.addListener(listener, mainExecutor)
 
         onDispose {
+            active.set(false)
             try {
                 if (cameraProviderFuture.isDone) {
                     boundAnalysis?.clearAnalyzer()
@@ -531,9 +553,14 @@ fun WarningOverlay(
     // them: the system time (not a remembered value) drives the pulse, so the
     // flash keeps running while the HUD holds the same warning.
     val urgent = warning?.let { it.repeatCount >= AlertPolicy.ESCALATION_REPEATS && it.type is WarningType.ForwardCollision } ?: false
-    // The tick re-emits on its own; keying the pulse on a plain clock read would
-    // freeze — a held warning produces no further recomposition.
-    val pulseNow = rememberFreshnessTick(periodMs = 200L)
+    // Tick only while an urgent collision is flashing: a permanent 5 Hz tick
+    // recomposes the overlay even on an idle screen.
+    val pulseNow by produceState(initialValue = System.currentTimeMillis(), urgent) {
+        while (urgent) {
+            value = System.currentTimeMillis()
+            delay(400L)
+        }
+    }
     val pulseOn = urgent && (pulseNow / 400L) % 2L == 0L
     Box(modifier = modifier) {
         if (urgent) {
@@ -810,10 +837,12 @@ fun StatusBar(
 @Composable
 fun PermissionRequest(
     onRequestPermission: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    permanentlyDenied: Boolean = false,
+    onOpenSettings: () -> Unit = {}
 ) {
     Column(
-        modifier = modifier.background(DarkBackground),
+        modifier = modifier.background(DarkBackground).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -822,9 +851,25 @@ fun PermissionRequest(
             style = MaterialTheme.typography.headlineSmall,
             color = Color.White
         )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            if (permanentlyDenied) {
+                "Camera access is blocked. Enable it in the app settings, or use video mode without the camera."
+            } else {
+                "Live lane and collision warnings need the camera. Video analysis works without it."
+            },
+            color = Color.White,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
         Spacer(modifier = Modifier.height(16.dp))
-        Button(onClick = onRequestPermission) {
-            Text("Grant Permission")
+        if (permanentlyDenied) {
+            Button(onClick = onOpenSettings) {
+                Text("Open app settings")
+            }
+        } else {
+            Button(onClick = onRequestPermission) {
+                Text("Grant Permission")
+            }
         }
     }
 }
