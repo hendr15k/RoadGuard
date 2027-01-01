@@ -169,7 +169,7 @@ dependencies {
 
     implementation("com.google.mlkit:object-detection:17.0.0")
 
-    implementation("com.google.dagger:hilt-android:2.50")
+    implementation("com.google.dagger:hilt-android:2.61")
     ksp("com.google.dagger:hilt-android-compiler:2.50")
     implementation("androidx.hilt:hilt-navigation-compose:1.1.0")
 
