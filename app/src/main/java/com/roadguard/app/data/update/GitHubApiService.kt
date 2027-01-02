@@ -44,9 +44,8 @@ class GitHubApiService @Inject constructor(
      * propagated success — the caller must not advertise them.
      */
     suspend fun getLatestRelease(): Result<GitHubRelease> = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        if (rateLimitGate.isBlocked(now)) {
-            val remainingSec = rateLimitGate.remainingMs(now) / 1000
+        if (rateLimitGate.isBlocked()) {
+            val remainingSec = rateLimitGate.remainingMs() / 1000
             return@withContext Result.failure(
                 Exception("Rate limited. Try again in $remainingSec seconds.")
             )
@@ -80,7 +79,7 @@ class GitHubApiService @Inject constructor(
                     nowMs = nowMs,
                     defaultMs = DEFAULT_BACKOFF_MS
                 )
-                rateLimitGate.blockFor(waitMs, nowMs)
+                rateLimitGate.blockFor(waitMs)
                 val waitSec = waitMs / 1000
                 Log.w(TAG, "Rate limited ($responseCode). Backing off for $waitSec s")
                 return@withContext Result.failure(

@@ -1,6 +1,7 @@
 package com.roadguard.app.data.ml
 
 import android.content.Context
+import android.os.SystemClock
 import android.graphics.Bitmap
 import android.graphics.Rect
 import com.google.mlkit.vision.common.InputImage
@@ -189,7 +190,7 @@ class VideoMlAnalyzer(
             // Retry with cooldown instead of a one-shot flag: a model
             // downloaded later (or a transient load failure) previously
             // needed a full process restart to take effect.
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (now - ufldRetryAtMs < UFLD_RETRY_COOLDOWN_MS) return null
             ufldRetryAtMs = now
             try {
@@ -228,11 +229,11 @@ class VideoMlAnalyzer(
         // between frames (or racing the callback) makes this frame's
         // samples stale; they are dropped at publish/dispatch time below.
         val dispatchGeneration = vehicleTracker.generation
-        if (currentTime - lastProcessTime < processInterval) {
+        if (SystemClock.elapsedRealtime() - lastProcessTime < processInterval) {
             bitmap.recycle()
             return
         }
-        lastProcessTime = currentTime
+        lastProcessTime = SystemClock.elapsedRealtime()
 
         // Ownership contract: this method owns `bitmap` after entry and must
         // recycle it on every synchronous exit. The async ML Kit path transfers

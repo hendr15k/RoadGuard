@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -234,7 +235,7 @@ private suspend fun runFrameProcessingLoop(
                 }
 
                 if (pendingRetryDelayMs == null && retrieverInitialized) {
-                    val currentTime = System.currentTimeMillis()
+                    val currentTime = SystemClock.elapsedRealtime()
                     if (currentPos != lastProcessedPosition && currentTime - lastFrameTime > 300L) {
                         lastProcessedPosition = currentPos
                         lastFrameTime = currentTime

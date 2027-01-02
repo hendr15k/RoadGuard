@@ -72,32 +72,38 @@ class RateLimitBackoffTest {
 
     @Test
     fun retryGateBlocksRetriesForTheWholeProductionDefault() {
-        val gate = RateLimitGate()
+        var monotonicNow = 10_000L
+        val gate = RateLimitGate { monotonicNow }
         val waitMs = rateLimitBackoffMs(null, null, nowMs, GitHubApiService.DEFAULT_BACKOFF_MS)
-        gate.blockFor(waitMs, nowMs)
+        gate.blockFor(waitMs)
 
-        assertTrue(gate.isBlocked(nowMs))
-        assertEquals(waitMs, gate.remainingMs(nowMs))
-        assertTrue(gate.isBlocked(nowMs + waitMs - 1_000L))
-        assertFalse(gate.isBlocked(nowMs + waitMs))
+        assertTrue(gate.isBlocked())
+        assertEquals(waitMs, gate.remainingMs())
+        monotonicNow += waitMs - 1_000L
+        assertTrue(gate.isBlocked())
+        monotonicNow += 1_000L
+        assertFalse(gate.isBlocked())
     }
 
     @Test
     fun retryGateBlocksRetriesAfterARetryAfterBackoffAsSentWith429() {
-        val gate = RateLimitGate()
-        gate.blockFor(rateLimitBackoffMs(30L, null, nowMs, default), nowMs)
-
-        assertTrue(gate.isBlocked(nowMs + 29_000L))
-        assertFalse(gate.isBlocked(nowMs + 30_000L))
+        var monotonicNow = 10_000L
+        val gate = RateLimitGate { monotonicNow }
+        gate.blockFor(rateLimitBackoffMs(30L, null, nowMs, default))
+        monotonicNow += 29_000L
+        assertTrue(gate.isBlocked())
+        monotonicNow += 1_000L
+        assertFalse(gate.isBlocked())
     }
 
     @Test
     fun retryGateIsOpenByDefaultAndAfterZeroWait() {
-        val gate = RateLimitGate()
-        assertFalse(gate.isBlocked(nowMs))
+        var monotonicNow = 10_000L
+        val gate = RateLimitGate { monotonicNow }
+        assertFalse(gate.isBlocked())
 
-        gate.blockFor(0L, nowMs)
-        assertFalse(gate.isBlocked(nowMs))
+        gate.blockFor(0L)
+        assertFalse(gate.isBlocked())
     }
 
     @Test

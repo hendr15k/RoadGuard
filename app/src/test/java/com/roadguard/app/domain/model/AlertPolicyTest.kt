@@ -218,11 +218,11 @@ class AlertPolicyTest {
     @Test
     fun resetDropsAPendingHazard() {
         feed(nowMs = 1_000, laneInfo = driftingLeft)
-        assertEquals(WarningType.LaneDepartureLeft, policy.snapshot().typeOrNull())
+        assertEquals(WarningType.LaneDepartureLeft, policy.snapshot(1_000L).typeOrNull())
 
         policy.reset()
 
-        assertEquals(AlertState.Idle, policy.snapshot())
+        assertEquals(AlertState.Idle, policy.snapshot(1_000L))
     }
 
     @Test
@@ -452,8 +452,51 @@ class AlertPolicyTest {
         feed(nowMs = 5_000, laneInfo = driftingLeft)
         // Reach in via a backwards evaluation, then read the snapshot too.
         feed(nowMs = 4_000, laneInfo = driftingLeft)
-        assertTrue(policy.snapshot() is AlertState.Idle || policy.snapshot() is AlertState.Warning)
-        val warning = policy.snapshot() as? AlertState.Warning
+        assertTrue(policy.snapshot(4_000L) is AlertState.Idle || policy.snapshot(4_000L) is AlertState.Warning)
+        val warning = policy.snapshot(4_000L) as? AlertState.Warning
         if (warning != null) assertTrue(warning.ageMs >= 0L)
+    }
+
+    @Test
+    fun oneRealFrameMustAgeFromItsTimestampNotFromIdleCalls() {
+        val first = feed(nowMs = 1_000L, laneInfo = driftingLeft)
+        assertEquals(AlertPhase.CONFIRMING, first.state.phaseOrNull())
+
+        // No further real frame: beyond the absence grace period the pending
+        // hazard is dropped instead of ageing into confirmation on wall time.
+        val idle = policy.evaluate(AppSettings(), null, null, 1_000L + AlertPolicy.LANE_CONFIRM_MS)
+        assertEquals(AlertState.Idle, idle.state)
+        assertNull(idle.signal)
+
+        // A later real observation starts a fresh confirmation instead of
+        // confirming from the silent gap.
+        val later = feed(nowMs = 2_500L, laneInfo = driftingLeft)
+        assertEquals(AlertPhase.CONFIRMING, later.state.phaseOrNull())
+        assertEquals(0L, (later.state as AlertState.Warning).ageMs)
+        assertNull(later.signal)
+    }
+
+    @Test
+    fun theSameFrameReevaluatedByTheTimerMustNotConfirmOrRepeat() {
+        feed(nowMs = 1_000L, laneInfo = driftingLeft.copy(timestamp = 1_000L))
+        // The 500 ms timer re-evaluates the stored sample at 2 s with the same
+        // capture timestamp and still inside the staleness window. Wall-clock age
+        // would reach the confirmation window here; the frame count must not.
+        val reevaluated = policy.evaluate(
+            settings = AppSettings(),
+            laneInfo = driftingLeft.copy(timestamp = 1_000L),
+            distance = null,
+            nowMs = 1_000L + AlertPolicy.LANE_CONFIRM_MS
+        )
+        assertEquals(AlertPhase.CONFIRMING, reevaluated.state.phaseOrNull())
+        assertNull(reevaluated.signal)
+    }
+
+    @Test
+    fun snapshotAgeUsesTheCallersClock() {
+        feed(nowMs = 1_000L, laneInfo = driftingLeft)
+        assertEquals(0L, (policy.snapshot(1_500L) as AlertState.Warning).ageMs)
+        assertEquals(AlertState.Idle, policy.snapshot(1_501L))
+        assertEquals(AlertState.Idle, policy.snapshot(900L))
     }
 }

@@ -262,8 +262,8 @@ object LaneGeometry {
         val span = botY - topY
         if (span <= 1f) return 0f
         // Camera/video model (camera has good coverage on 1920px class images).
-    val cov = min(1f, span / (FULL_SPAN_FRACTION * frameHeight))
-    if (!cov.isFinite()) return 0f
+        val cov = min(1f, span / (FULL_SPAN_FRACTION * frameHeight))
+        if (!cov.isFinite()) return 0f
         val extra = max(0f, (evalRow - botY) / span)
         val penalty = (1f - (extra - FREE_EXTRAPOLATION) / 0.6f)
             .coerceIn(EXTRAPOLATION_FLOOR, 1f)

@@ -2,6 +2,7 @@ package com.roadguard.app.data.ml
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.SystemClock
 import android.graphics.Rect
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -178,7 +179,7 @@ class MlDetectionAnalyzer(
             // Retry with cooldown instead of a one-shot flag: a model
             // downloaded later (or a transient load failure) previously
             // needed a full process restart to take effect.
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             if (now - ufldRetryAtMs < UFLD_RETRY_COOLDOWN_MS) return null
             ufldRetryAtMs = now
             try {
@@ -205,7 +206,7 @@ class MlDetectionAnalyzer(
         // while this frame is still processing, its lane sample belongs to
         // the old source and must not be published (checked below).
         val dispatchGeneration = vehicleTracker.generation
-        if (currentTime - lastProcessTime < processInterval) {
+        if (SystemClock.elapsedRealtime() - lastProcessTime < processInterval) {
             imageProxy.close()
             return
         }
@@ -218,7 +219,7 @@ class MlDetectionAnalyzer(
             imageProxy.close()
             return
         }
-        lastProcessTime = currentTime
+        lastProcessTime = SystemClock.elapsedRealtime()
 
         // === ImageProxy-Lifecycle: WICHTIG ===
         // ML Kit ObjectDetector ist async. Wenn wir imageProxy.close() synchron

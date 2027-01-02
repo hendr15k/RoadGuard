@@ -48,8 +48,8 @@ android {
         applicationId = "com.roadguard.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "v1.0.70"
+        versionCode = 29
+        versionName = "v1.0.71"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
