@@ -73,8 +73,16 @@ class AlertPolicy {
     private var lastRepeatMs: Long = 0
     private var repeatCount: Int = 0
     private var lastSeenMs: Long = 0
+    private var lastObservationMs: Long = Long.MIN_VALUE
+    private var lastCountedLaneMs: Long = Long.MIN_VALUE
+    private var lastCountedDistanceMs: Long = Long.MIN_VALUE
 
-    fun snapshot(): AlertState = buildState(ageMs = if (lastSeenMs > 0) (lastSeenMs - hazardStartMs).coerceAtLeast(0L) else 0L)
+    fun snapshot(nowMs: Long): AlertState =
+        if (current == null || nowMs < lastSeenMs || nowMs - lastSeenMs > ABSENCE_GRACE_MS) {
+            AlertState.Idle
+        } else {
+            buildState(ageMs = (lastObservationMs - hazardStartMs).coerceAtLeast(0L))
+        }
 
     fun reset() {
         current = null
@@ -83,12 +91,15 @@ class AlertPolicy {
         lastRepeatMs = 0
         repeatCount = 0
         lastSeenMs = 0
+        lastObservationMs = Long.MIN_VALUE
+        lastCountedLaneMs = Long.MIN_VALUE
+        lastCountedDistanceMs = Long.MIN_VALUE
     }
 
     fun evaluate(
         settings: AppSettings,
-        laneInfo: LaneInfo?,
-        distance: VehicleDistance?,
+        laneInfo: LaneInfo? = null,
+        distance: VehicleDistance? = null,
         nowMs: Long
     ): AlertEvaluation {
         val laneHazard = laneHazard(settings, laneInfo, nowMs)
@@ -97,36 +108,66 @@ class AlertPolicy {
 
         if (hazard == null) {
             // Brief dropouts (one missed frame) must not reset a pending hazard,
-            // but silence that outlives the grace period clears it.
+            // but silence that outlives the grace period clears it. The reported
+            // age stays frozen at the last real observation: periodic no-sample
+            // ticks must not manufacture persistence out of wall-clock time.
             val silenceMs = (nowMs - lastSeenMs).coerceAtLeast(0L)
             if (current == null || silenceMs > ABSENCE_GRACE_MS) {
                 reset()
                 return AlertEvaluation(AlertState.Idle, null)
             }
-            return AlertEvaluation(buildState(ageMs = (nowMs - hazardStartMs).coerceAtLeast(0L)), null)
+            return AlertEvaluation(
+                buildState(ageMs = (lastObservationMs - hazardStartMs).coerceAtLeast(0L)),
+                null
+            )
         }
 
-        // A clock that jumped backwards is a gap by definition: treat it as
-        // "unrelated hazard" so confirmation restarts instead of silently
-        // continuing the old one.
-        val rawGapMs = nowMs - lastSeenMs
-        val gapMs = if (rawGapMs < 0L) (if (confirmedAtMs > 0L) OBSERVATION_GAP_MS else STALE_MS) + 1L
-            else rawGapMs
-        if (current != hazard || gapMs > (if (confirmedAtMs > 0L) OBSERVATION_GAP_MS else STALE_MS)) {
-            // New hazard (or a long detection gap): confirmation starts over.
-            // A pending hazard expires quicker (STALE_MS) than an already
-            // confirmed alarm (OBSERVATION_GAP_MS) — otherwise a 2 s
-            // dropout would either kill every repeat or never clear a
-            // spurious pending confirmation.
+        val observationMs = if (collisionHazard != null) {
+            distance!!.timestamp
+        } else {
+            laneInfo!!.timestamp
+        }
+        val alreadyCounted = if (collisionHazard != null) {
+            observationMs == lastCountedDistanceMs
+        } else {
+            observationMs == lastCountedLaneMs
+        }
+        if (alreadyCounted && current == hazard) {
+            // MainViewModel re-evaluates the stored sample on a timer. The same
+            // frame must count once: confirmation and repeats advance only when
+            // a distinct frame (new capture timestamp) for this hazard arrives.
+            return AlertEvaluation(
+                buildState(ageMs = (lastObservationMs - hazardStartMs).coerceAtLeast(0L)),
+                null
+            )
+        }
+
+        val gapMs = if (lastObservationMs == Long.MIN_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            observationMs - lastObservationMs
+        }
+        val gapLimitMs = if (confirmedAtMs > 0L) OBSERVATION_GAP_MS else STALE_MS
+        if (current != hazard || gapMs < 0L || gapMs > gapLimitMs) {
+            // New hazard, a backwards clock, or a long gap between real frames:
+            // confirmation starts over at this observation. A pending hazard
+            // expires quicker (STALE_MS) than an already confirmed alarm
+            // (OBSERVATION_GAP_MS), matching the previous gate.
             current = hazard
-            hazardStartMs = nowMs
+            hazardStartMs = observationMs
             confirmedAtMs = 0
             lastRepeatMs = 0
             repeatCount = 0
         }
+        if (collisionHazard != null) {
+            lastCountedDistanceMs = observationMs
+        } else {
+            lastCountedLaneMs = observationMs
+        }
+        lastObservationMs = observationMs
         lastSeenMs = nowMs
 
-        val ageMs = (nowMs - hazardStartMs).coerceAtLeast(0L)
+        val ageMs = (observationMs - hazardStartMs).coerceAtLeast(0L)
         val confirmMs = if (hazard is WarningType.ForwardCollision) {
             COLLISION_CONFIRM_MS
         } else {
@@ -134,8 +175,8 @@ class AlertPolicy {
         }
 
         if (confirmedAtMs == 0L && ageMs >= confirmMs) {
-            confirmedAtMs = nowMs
-            lastRepeatMs = nowMs
+            confirmedAtMs = observationMs
+            lastRepeatMs = observationMs
             return AlertEvaluation(buildState(ageMs), AlertSignal(hazard, 0, urgent = false))
         }
 
@@ -147,9 +188,9 @@ class AlertPolicy {
                 // Lane repeats honor the user setting directly (they may choose < 1s).
                 (settings.alertRepeatSeconds * 1000).toLong().coerceAtLeast(200L)
             }
-            if (nowMs - lastRepeatMs >= interval) {
+            if (observationMs - lastRepeatMs >= interval) {
                 repeatCount++
-                lastRepeatMs = nowMs
+                lastRepeatMs = observationMs
                 val urgent = hazard is WarningType.ForwardCollision &&
                     repeatCount >= ESCALATION_REPEATS
                 return AlertEvaluation(buildState(ageMs), AlertSignal(hazard, repeatCount, urgent))

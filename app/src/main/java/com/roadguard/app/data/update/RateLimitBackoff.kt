@@ -40,16 +40,16 @@ internal fun isRateLimitStatus(responseCode: Int): Boolean =
     responseCode == 403 || responseCode == 429
 
 /** In-memory retry gate: no API call is made until the backoff has elapsed. */
-internal class RateLimitGate {
+internal class RateLimitGate(private val monotonicNowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }) {
 
     @Volatile
     private var blockedUntilMs: Long = 0L
 
-    fun isBlocked(nowMs: Long): Boolean = nowMs < blockedUntilMs
+    fun isBlocked(nowMs: Long = monotonicNowMs()): Boolean = nowMs < blockedUntilMs
 
-    fun remainingMs(nowMs: Long): Long = (blockedUntilMs - nowMs).coerceAtLeast(0L)
+    fun remainingMs(nowMs: Long = monotonicNowMs()): Long = (blockedUntilMs - nowMs).coerceAtLeast(0L)
 
-    fun blockFor(waitMs: Long, nowMs: Long) {
+    fun blockFor(waitMs: Long, nowMs: Long = monotonicNowMs()) {
         val wait = waitMs.coerceAtLeast(0L)
         blockedUntilMs = if (wait > Long.MAX_VALUE - nowMs) Long.MAX_VALUE else nowMs + wait
     }
